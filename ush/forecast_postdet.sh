@@ -678,19 +678,14 @@ MOM6_postdet() {
     local restart_prefix="${restart_dir}/${restart_date:0:8}.${restart_date:8:2}0000.MOM.res"
     cpreq "${restart_prefix}.nc" "${DATA}/INPUT/MOM.res.nc"
 
-    # MOM6 spreads the restart over MOM.res.nc plus a variable number of MOM.res_N.nc
-    # files: any field that would push a file past the 4 GiB netCDF limit is started in
-    # a new file, so the count depends on the resolution *and* on which parameterizations
-    # register restart fields.  Copy every tile that is present rather than assuming a
-    # fixed count.  MOM6 stops scanning at the first missing index, so the sequence must
-    # be contiguous; loop the same way it does.
+    # The MOM.res_N.nc count varies by run; copy up to the first gap, as MOM6 reads them.
     local nn=1
     while [[ -f "${restart_prefix}_${nn}.nc" ]]; do
         cpreq "${restart_prefix}_${nn}.nc" "${DATA}/INPUT/MOM.res_${nn}.nc"
         nn=$((nn + 1))
     done
 
-    # A hole in the sequence would silently truncate the restart, so fail loudly instead.
+    # A gap would silently truncate the restart.
     local ntiles_linked ntiles_present
     ntiles_linked=$((nn - 1))
     ntiles_present=$(find "${restart_dir}" -maxdepth 1 -name "$(basename "${restart_prefix}")_*.nc" | wc -l)
@@ -833,11 +828,7 @@ MOM6_out() {
         cpfs "${DATA}/MOM6_OUTPUT/MOM_parameter_doc.all" "${COMOUT_CONF}/MOM_parameter_doc.all"
     fi
 
-    # Create a list of MOM6 restart files.
-    # Coarser than 1/2 degree has a single MOM restart; finer resolutions are spread over
-    # MOM.res.nc plus a variable number of MOM.res_N.nc files (see MOM6_postdet).  The
-    # count is a property of the run, not just the resolution, so list what the model
-    # actually wrote instead of hard-coding it.
+    # List the MOM6 restart files the model actually wrote (MOM.res.nc plus any MOM.res_N.nc).
     local mom6_restart_files mom6_restart_file restart_file nn
     mom6_restart_files=(MOM.res.nc)
     nn=1
