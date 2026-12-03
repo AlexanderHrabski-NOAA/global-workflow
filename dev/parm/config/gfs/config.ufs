@@ -537,7 +537,7 @@ if [[ "${skip_mom6}" == "false" ]]; then
       elif [[ "${RUN}" = gdas ]]; then
         ntasks_mom6=1920
       elif [[ "${RUN}" = gfs ]]; then
-        ntasks_mom6=1440
+        ntasks_mom6=1920
       else
         ntasks_mom6=1320
       fi
@@ -630,7 +630,7 @@ if [[ "${skip_cice6}" == "false" ]]; then
     "008")
       # Blocks (NX_GLB=4500): gfs 6x1649, enkfgdas 36x1649, gdas 9x1649.
       if [[ "${RUN}" = gfs ]]; then
-        ntasks_cice6=1500
+        ntasks_cice6=1000
         cice6_processor_shape="slenderX2"
       elif [[ "${RUN}" = enkfgdas ]]; then
         ntasks_cice6=250
