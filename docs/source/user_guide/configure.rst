@@ -146,6 +146,13 @@ Their defaults live in the ``ocn`` and ``ice`` sections of each net's
 ``MOM6_DATA_TABLE_TEMPLATE`` (``config.ocn``)
   Full path to the ``data_table`` template.
 
+``MOM6_LAYOUT_FILE`` (``config.ocn``)
+  Optional full path to a ``MOM_layout`` file, copied verbatim (not templated)
+  to ``INPUT/MOM_layout``. Only used when ``OCNRES=008``; empty by default. If it
+  sets ``IO_LAYOUT`` above ``1,1``, MOM6 writes tiled history and restart files.
+  The forecast job joins the tiles with ``mppnccombine`` before they reach COM.
+  RERUN restarts are used as tiles.
+
 ``CICE_TEMPLATE`` (``config.ice``)
   Full path to the ``ice_in`` template.
 

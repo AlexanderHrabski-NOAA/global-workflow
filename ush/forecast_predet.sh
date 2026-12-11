@@ -47,6 +47,31 @@ nhour() {
     echo "${hours}"
 }
 
+MOM6_tiles_complete() {
+    # Usage: MOM6_tiles_complete <path/file.nc>
+    # True if exactly MOM6_IO_NTILES tiles <file.nc>.NNNN exist; MOM6 and mppnccombine need the full set.
+    local file=${1:?} ntiles
+    ntiles=$(find "$(dirname "${file}")" -maxdepth 1 -name "$(basename "${file}").[0-9][0-9][0-9][0-9]" | wc -l)
+    ((ntiles == MOM6_IO_NTILES))
+}
+
+MOM6_restart_complete() {
+    # Usage: MOM6_restart_complete <dir> <YYYYMMDD.HH0000>
+    # True if the whole MOM.res.nc exists, or MOM.res.nc and every MOM.res_N.nc are complete tile sets.
+    # Tile sets must run contiguously from _1, since MOM6 stops reading at the first missing set.
+    local dir=${1:?} stamp=${2:?}
+    local prefix="${dir}/${stamp}.MOM.res" nn=1 nsets
+    if [[ -f "${prefix}.nc" ]]; then return 0; fi
+    if [[ "${MOM6_TILED_IO:-NO}" != "YES" ]]; then return 1; fi
+    if ! MOM6_tiles_complete "${prefix}.nc"; then return 1; fi
+    while [[ -f "${prefix}_${nn}.nc.0000" ]]; do
+        if ! MOM6_tiles_complete "${prefix}_${nn}.nc"; then return 1; fi
+        nn=$((nn + 1))
+    done
+    nsets=$(find "${dir}" -maxdepth 1 -name "${stamp}.MOM.res_*.nc.0000" | wc -l)
+    ((nsets == nn - 1))
+}
+
 FV3_coldstarts() {
     # Function to return an comma-separated string of cold-start input files for FV3
     # Create an array of chgres-ed FV3 files
@@ -766,6 +791,31 @@ MOM6_predet() {
     # MOM_channels is configurable based on resolution, but is treated as a fix file
     # MOM_override is a template that allows user to override default namelist settings, but is also treated as a fix file
     cpreq "${FIXglobal}/mom6/${OCNRES}/"* "${DATA}/INPUT/" # TODO: These need to be explicit
+
+    # Optional MOM_layout (008 only): IO_LAYOUT > 1,1 makes MOM6 write tiled files,
+    # which UFS_det, MOM6_postdet and MOM6_out then handle.
+    MOM6_TILED_IO="NO"
+    MOM6_IO_NTILES=1
+    if [[ -n "${MOM6_LAYOUT_FILE:-}" ]]; then
+        if [[ "${OCNRES}" == "008" ]]; then
+            cpreq "${MOM6_LAYOUT_FILE}" "${DATA}/INPUT/MOM_layout"
+            # Tile count drives combine/restart logic; unset IO_LAYOUT is MOM6's default 1,1.
+            local io_layout
+            io_layout=$(sed -e 's/!.*//' "${DATA}/INPUT/MOM_layout" | awk -F= '$1 ~ /^[[:space:]]*IO_LAYOUT[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2}' | tail -1)
+            io_layout=${io_layout:-1,1}
+            if [[ ! "${io_layout}" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]; then
+                echo "FATAL ERROR: IO_LAYOUT '${io_layout}' in ${MOM6_LAYOUT_FILE} must be two positive integers (0,0 unsupported)"
+                exit 1
+            fi
+            MOM6_IO_NTILES=$((${io_layout%,*} * ${io_layout#*,}))
+            if ((MOM6_IO_NTILES > 1)); then
+                MOM6_TILED_IO="YES"
+            fi
+            echo "INFO: MOM6 IO_LAYOUT=${io_layout}, ${MOM6_IO_NTILES} tile(s) per file"
+        else
+            echo "WARNING: MOM6_LAYOUT_FILE is only supported for OCNRES=008; ignoring it for OCNRES=${OCNRES}"
+        fi
+    fi
 
     # Add to the MOM_override file, to have ISO timestamp
     cat >> "${DATA}/INPUT/MOM_override" << EOF

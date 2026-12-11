@@ -81,6 +81,14 @@ MOM6_namelists() {
     echo "Rendered MOM_input:"
     cat "${DATA}/INPUT/MOM_input"
 
+    # MOM_layout (staged by MOM6_predet, 008 only) must be in parameter_filename for MOM6 to read it.
+    # TODO: List MOM_layout in the UFS global_control.nml.IN (submodule update) and drop this sed.
+    #       That also means handling MOM_layout arriving other ways (fix file via the
+    #       FIXglobal/mom6/<res>/* glob, or not vendored via the YAML).
+    if [[ "${OCNRES}" == "008" && -n "${MOM6_LAYOUT_FILE:-}" ]]; then
+        sed -i "/parameter_filename/s|'INPUT/MOM_override'|'INPUT/MOM_layout','INPUT/MOM_override'|" "${DATA}/input.nml"
+    fi
+
     # ----------------------------------------------------------------
     # data_table
     # ----------

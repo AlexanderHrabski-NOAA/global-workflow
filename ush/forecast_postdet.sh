@@ -658,6 +658,17 @@ CPL_out() {
     fi
 }
 
+MOM6_history_link() {
+    # Usage: MOM6_history_link <target> <link>
+    # Tiled IO writes <link>.NNNN, not <link>, so a symlink would never be written through;
+    # record the pair instead and let MOM6_out combine the tiles into <target>.
+    if [[ "${MOM6_TILED_IO:-NO}" == "YES" ]]; then
+        echo "${2} ${1}" >> "${DATA}/mom6_history_manifest"
+    else
+        ${NLN} "${1}" "${2}"
+    fi
+}
+
 MOM6_postdet() {
     echo "SUB ${FUNCNAME[0]}: MOM6 after run type determination"
 
@@ -676,26 +687,45 @@ MOM6_postdet() {
 
     # Copy MOM6 ICs
     local restart_prefix="${restart_dir}/${restart_date:0:8}.${restart_date:8:2}0000.MOM.res"
-    cpreq "${restart_prefix}.nc" "${DATA}/INPUT/MOM.res.nc"
 
-    # The MOM.res_N.nc count varies by run; copy up to the first gap, as MOM6 reads them.
-    local nn=1
-    while [[ -f "${restart_prefix}_${nn}.nc" ]]; do
-        cpreq "${restart_prefix}_${nn}.nc" "${DATA}/INPUT/MOM.res_${nn}.nc"
-        nn=$((nn + 1))
-    done
+    # RERUN with tiled IO: UFS_det accepted a complete tile set; stage it as tiles to skip a combine.
+    # MOM6 reads MOM.res.nc.NNNN via IO_LAYOUT only when no whole MOM.res.nc exists.
+    if [[ "${RERUN}" == "YES" && "${MOM6_TILED_IO:-NO}" == "YES" && ! -f "${restart_prefix}.nc" ]]; then
+        local sfx tile nn=1
+        local -a sets=("")
+        while [[ -f "${restart_prefix}_${nn}.nc.0000" ]]; do
+            sets+=("_${nn}")
+            nn=$((nn + 1))
+        done
+        rm -f "${DATA}/INPUT/MOM.res"*.nc # a stray whole file would take precedence over the tiles
+        for sfx in "${sets[@]}"; do
+            for tile in "${restart_prefix}${sfx}.nc".[0-9][0-9][0-9][0-9]; do
+                cpreq "${tile}" "${DATA}/INPUT/MOM.res${sfx}.nc.${tile##*.}"
+            done
+        done
+        echo "Copied ${#sets[@]} tiled MOM6 restart set(s) of ${MOM6_IO_NTILES} tiles for RERUN"
+    else
+        cpreq "${restart_prefix}.nc" "${DATA}/INPUT/MOM.res.nc"
 
-    # A gap would silently truncate the restart.
-    local ntiles_linked ntiles_present
-    ntiles_linked=$((nn - 1))
-    ntiles_present=$(find "${restart_dir}" -maxdepth 1 -name "$(basename "${restart_prefix}")_*.nc" | wc -l)
-    if (( ntiles_present != ntiles_linked )); then
-        echo "FATAL ERROR: MOM6 restart tiles under ${restart_dir} are not contiguous;"
-        echo "             ${ntiles_present} '$(basename "${restart_prefix}")_*.nc' files exist"
-        echo "             but only ${ntiles_linked} form an unbroken sequence from _1."
-        exit 25
+        # The MOM.res_N.nc count varies by run; copy up to the first gap, as MOM6 reads them.
+        local nn=1
+        while [[ -f "${restart_prefix}_${nn}.nc" ]]; do
+            cpreq "${restart_prefix}_${nn}.nc" "${DATA}/INPUT/MOM.res_${nn}.nc"
+            nn=$((nn + 1))
+        done
+
+        # A gap would silently truncate the restart.
+        local ntiles_linked ntiles_present
+        ntiles_linked=$((nn - 1))
+        ntiles_present=$(find "${restart_dir}" -maxdepth 1 -name "$(basename "${restart_prefix}")_*.nc" | wc -l)
+        if (( ntiles_present != ntiles_linked )); then
+            echo "FATAL ERROR: MOM6 restart tiles under ${restart_dir} are not contiguous;"
+            echo "             ${ntiles_present} '$(basename "${restart_prefix}")_*.nc' files exist"
+            echo "             but only ${ntiles_linked} form an unbroken sequence from _1."
+            exit 25
+        fi
+        echo "Copied MOM.res.nc plus ${ntiles_linked} MOM.res_N.nc tiles for OCNRES=${OCNRES}"
     fi
-    echo "Copied MOM.res.nc plus ${ntiles_linked} MOM.res_N.nc tiles for OCNRES=${OCNRES}"
 
     # Copy increment (only when RERUN=NO)
     if [[ "${RERUN}" == "NO" ]]; then
@@ -705,6 +735,7 @@ MOM6_postdet() {
     fi # if [[ "${RERUN}" == "NO" ]]; then
 
     # Link output files
+    rm -f "${DATA}/mom6_history_manifest" # filled by MOM6_history_link when IO is tiled
     case ${RUN} in
         gfs | enkfgfs | gefs | gcafs) # Link output files for RUN=gfs|enkfgfs|gefs|gcafs
             # Looping over MOM6 output hours
@@ -738,7 +769,7 @@ MOM6_postdet() {
                 source_file_log="${vdate:0:8}.${vdate:8:2}0000.mom6.${ihour}h"
                 dest_file="${RUN}.t${cyc}z.${interval}hr_avg.f${fhr3}.nc"
                 dest_file_log="${RUN}.t${cyc}z.${interval}hr_avg.log.f${fhr3}.txt"
-                ${NLN} "${COMOUT_OCEAN_HISTORY}/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
+                MOM6_history_link "${COMOUT_OCEAN_HISTORY}/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
                 ${NLN} "${COMOUT_OCEAN_HISTORY}/${dest_file_log}" "${DATA}/${source_file_log}"
 
                 last_fhr=${fhr}
@@ -780,11 +811,11 @@ MOM6_postdet() {
                 dest_file_log="${RUN}.t${cyc}z.${interval}hr_avg.log.f${fhr3}.txt"
                 if [[ "${MEMBER}" -eq 0 ]]; then
                     mkdir -p "${DATAROOT}/${RUN}efcs000.${PDY:-}${cyc}/output/MOM6_OUTPUT/model/history"
-                    ${NLN} "${DATAROOT}/${RUN}efcs000.${PDY:-}${cyc}/output/MOM6_OUTPUT/model/history/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
+                    MOM6_history_link "${DATAROOT}/${RUN}efcs000.${PDY:-}${cyc}/output/MOM6_OUTPUT/model/history/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
                     ${NLN} "${DATAROOT}/${RUN}efcs000.${PDY:-}${cyc}/output/MOM6_OUTPUT/model/history/${dest_file_log}" "${DATA}/${source_file_log}"
                 else
                     mkdir -p "${DATAoutput}/MOM6_OUTPUT/model/history"
-                    ${NLN} "${DATAoutput}/MOM6_OUTPUT/model/history/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
+                    MOM6_history_link "${DATAoutput}/MOM6_OUTPUT/model/history/${dest_file}" "${DATAoutput}/MOM6_OUTPUT/${source_file}"
                     ${NLN} "${DATAoutput}/MOM6_OUTPUT/model/history/${dest_file_log}" "${DATA}/${source_file_log}"
                 fi
 
@@ -799,7 +830,7 @@ MOM6_postdet() {
             for fhr in ${MOM6_OUTPUT_FH}; do
                 fhr3=$(printf %03i "${fhr}")
                 vdatestr=$(date --utc -d "${current_cycle:0:8} ${current_cycle:8:2} + ${fhr} hours" +%Y_%m_%d_%H)
-                ${NLN} "${COMOUT_OCEAN_HISTORY}/${RUN}.t${cyc}z.inst.f${fhr3}.nc" "${DATAoutput}/MOM6_OUTPUT/ocn_${vdatestr}.nc"
+                MOM6_history_link "${COMOUT_OCEAN_HISTORY}/${RUN}.t${cyc}z.inst.f${fhr3}.nc" "${DATAoutput}/MOM6_OUTPUT/ocn_${vdatestr}.nc"
             done
             ;;
         *)
@@ -832,7 +863,9 @@ MOM6_out() {
     local mom6_restart_files mom6_restart_file restart_file nn
     mom6_restart_files=(MOM.res.nc)
     nn=1
-    while compgen -G "${DATArestart}/MOM6_RESTART/*.MOM.res_${nn}.nc" > /dev/null; do
+    # Tiled IO leaves only <file>.NNNN tiles, so look for those too.
+    while compgen -G "${DATArestart}/MOM6_RESTART/*.MOM.res_${nn}.nc" > /dev/null ||
+        compgen -G "${DATArestart}/MOM6_RESTART/*.MOM.res_${nn}.nc.0000" > /dev/null; do
         mom6_restart_files+=("MOM.res_${nn}.nc")
         nn=$((nn + 1))
     done
@@ -849,7 +882,7 @@ MOM6_out() {
             echo "Copying MOM6 restarts for 'RUN=${RUN}' at ${restart_date}"
             for mom6_restart_file in "${mom6_restart_files[@]}"; do
                 restart_file="${restart_date:0:8}.${restart_date:8:2}0000.${mom6_restart_file}"
-                echo "cpfs ${DATArestart}/MOM6_RESTART/${restart_file} ${COMOUT_OCEAN_RESTART}/${restart_file}" >> "${cmdfile}"
+                MOM6_restart_cmd "${restart_file}" >> "${cmdfile}"
             done
             ;;
         gfs | gefs | sfs | gcafs) # Copy MOM6 restarts at the end of the forecast segment to COM for RUN=gfs|gefs|sfs
@@ -858,7 +891,7 @@ MOM6_out() {
                 echo "Copying MOM6 restarts for 'RUN=${RUN}' at ${forecast_end_cycle}"
                 for mom6_restart_file in "${mom6_restart_files[@]}"; do
                     restart_file="${forecast_end_cycle:0:8}.${forecast_end_cycle:8:2}0000.${mom6_restart_file}"
-                    echo "cpfs ${DATArestart}/MOM6_RESTART/${restart_file} ${COMOUT_OCEAN_RESTART}/${restart_file}" >> "${cmdfile}"
+                    MOM6_restart_cmd "${restart_file}" >> "${cmdfile}"
                 done
             fi
             ;;
@@ -868,17 +901,42 @@ MOM6_out() {
             ;;
     esac
 
+    # Tiled IO: combine each history file's tiles straight into its COM target (recorded by MOM6_history_link)
+    if [[ -s "${DATA}/mom6_history_manifest" ]]; then
+        local tile_base target
+        while read -r tile_base target; do
+            echo "${USHglobal}/mom6_combine_tiles.sh history ${tile_base} ${MOM6_IO_NTILES} ${target}" >> "${cmdfile}"
+        done < "${DATA}/mom6_history_manifest"
+    fi
+
     if [[ -s "${cmdfile}" ]]; then
-        if [[ ! -d "${COMOUT_OCEAN_RESTART}" ]]; then
+        if [[ ! -d "${COMOUT_OCEAN_RESTART}" ]] && grep -q "${COMOUT_OCEAN_RESTART}" "${cmdfile}"; then
             echo "INFO: Directory ${COMOUT_OCEAN_RESTART} does not exist, creating..."
             mkdir -p "${COMOUT_OCEAN_RESTART}"
         fi
 
-        "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
+        if [[ "${MOM6_TILED_IO:-NO}" == "YES" ]]; then
+            # Each mppnccombine holds ~one whole 8 km file in memory and run_mpmd packs tasks
+            # onto one node, so cap concurrency (RTOFS spreads them with sleep padding instead).
+            max_tasks_per_node="${MOM6_COMBINE_MAX_TASKS:-8}" "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
+        else
+            "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
+        fi
         export err=$?
         if [[ ${err} -ne 0 ]]; then
-            err_exit "run_mpmd.sh failed to copy MOM6 restart files!"
+            err_exit "run_mpmd.sh failed to copy/combine MOM6 output files!"
         fi
+    fi
+}
+
+MOM6_restart_cmd() {
+    # Usage: MOM6_restart_cmd <restart_file>
+    # cpfs a whole restart; with tiled IO and no whole file, combine its tiles straight into COM.
+    local src="${DATArestart}/MOM6_RESTART/${1:?}" dest="${COMOUT_OCEAN_RESTART}/${1}"
+    if [[ "${MOM6_TILED_IO:-NO}" == "YES" && ! -f "${src}" ]]; then
+        echo "${USHglobal}/mom6_combine_tiles.sh restart ${src} ${MOM6_IO_NTILES} ${dest}"
+    else
+        echo "cpfs ${src} ${dest}"
     fi
 }
 

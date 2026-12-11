@@ -434,7 +434,7 @@ done
 
 safe_link_or_copy "${HOMEglobal}/sorc/upp.fd/exec/upp.x" .
 
-for ufs_utilsexe in chgres_cube emcsfc_ice_blend emcsfc_snow2mdl global_cycle regridStates.x; do
+for ufs_utilsexe in chgres_cube emcsfc_ice_blend emcsfc_snow2mdl global_cycle mppnccombine regridStates.x; do
     safe_link_or_copy "${HOMEglobal}/sorc/ufs_utils.fd/exec/${ufs_utilsexe}" .
 done
 

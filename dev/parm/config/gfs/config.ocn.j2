@@ -14,6 +14,10 @@ export DO_OCN_PERT_EPBL="NO"  # In MOM_input, this variable determines PERT_EPBL
 # preserve.
 export MOM6_INPUT_TEMPLATE="{{ MOM6_INPUT_TEMPLATE }}"
 export MOM6_DATA_TABLE_TEMPLATE="{{ MOM6_DATA_TABLE_TEMPLATE }}"
+# Optional MOM_layout; 008 only. IO_LAYOUT > 1,1 tiles MOM6 output, combined after the forecast.
+export MOM6_LAYOUT_FILE="{{ MOM6_LAYOUT_FILE }}"
+# Max concurrent mppnccombine tasks in MOM6_out; each holds ~one whole 8 km file in memory.
+export MOM6_COMBINE_MAX_TASKS=8
 
 # Templated variables in MOM_input_template
 export MOM6_USE_LI2016="True" # set to False for restart reproducibility

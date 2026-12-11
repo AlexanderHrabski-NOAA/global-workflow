@@ -100,5 +100,6 @@ aero: {}
 ocn:
   MOM6_INPUT_TEMPLATE: "${PARMglobal}/ufs/MOM_input_${OCNRES}.IN"
   MOM6_DATA_TABLE_TEMPLATE: "${PARMglobal}/ufs/MOM6_data_table.IN"
+  MOM6_LAYOUT_FILE: ""  # optional MOM_layout (IO_LAYOUT); used only for OCNRES=008
 ice:
   CICE_TEMPLATE: "${PARMglobal}/ufs/ice_in.IN"

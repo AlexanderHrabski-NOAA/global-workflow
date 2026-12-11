@@ -70,7 +70,7 @@ UFS_det() {
     local ii filepath filename
     local rdate seconds
     local fv3_rst_ok cmeps_rst_ok mom6_rst_ok cice6_rst_ok ww3_rst_ok
-    local hdate hdatep1 fhout_ocn_by_2
+    local hdate hdatep1 fhout_ocn_by_2 hfile
     for ((ii = nrestarts - 1; ii >= 0; ii--)); do
 
         filepath="${file_array[ii]}"
@@ -97,28 +97,36 @@ UFS_det() {
                 cmeps_rst_ok="NO"
             fi
             # TODO: add checks for other MOM6 restarts as well
-            if [[ ! -f "${DATArestart}/MOM6_RESTART/${rdate:0:8}.${rdate:8:2}0000.MOM.res.nc" ]]; then
+            # Tiled IO: need a complete (whole or tiled) set; incomplete sets fall back to an older rdate.
+            if [[ "${MOM6_TILED_IO:-NO}" == "YES" ]]; then
+                if ! MOM6_restart_complete "${DATArestart}/MOM6_RESTART" "${rdate:0:8}.${rdate:8:2}0000"; then
+                    mom6_rst_ok="NO"
+                fi
+            elif [[ ! -f "${DATArestart}/MOM6_RESTART/${rdate:0:8}.${rdate:8:2}0000.MOM.res.nc" ]]; then
                 mom6_rst_ok="NO"
-            else
-                # Also check for MOM6 history file availability
-                # This is done because MOM6 output and restart files are asynchronous
-                # TODO: We now have MOM6 log files, and so this logic can be updated to only check that 1 time level is written
-                # and confirm that the file is fully written via the log file.
-                # TODO: SFS runs with 24-hr averaging of ocean output, which causes issues with restart checks,
-                # TODO: so we will skip them for now, and revisit this logic later
-                if [[ "${FHOUT_OCN}" -le 6 ]]; then
-                    fhout_ocn_by_2=$((FHOUT_OCN / 2))
-                    hdate=$(date -u -d "${rdate:0:8} ${rdate:8:2} + ${fhout_ocn_by_2} hours" +"%Y%m%d%H")
-                    if [[ ! -f "${DATAoutput}/MOM6_OUTPUT/ocn_${hdate:0:4}_${hdate:4:2}_${hdate:6:2}_${hdate:8:2}_00.nc" ]]; then
-                        mom6_rst_ok="NO"
-                    else
-                        # Also check for the next MOM6 history file (hdate + FHOUT_OCN hours)
-                        hdatep1=$(date -u -d "${hdate:0:8} ${hdate:8:2} + ${FHOUT_OCN} hours" +"%Y%m%d%H")
-                        if [[ ! -f "${DATAoutput}/MOM6_OUTPUT/ocn_${hdatep1:0:4}_${hdatep1:4:2}_${hdatep1:6:2}_${hdatep1:8:2}_00.nc" ]]; then
+            fi
+            # Also check for MOM6 history file availability
+            # This is done because MOM6 output and restart files are asynchronous
+            # TODO: We now have MOM6 log files, and so this logic can be updated to only check that 1 time level is written
+            # and confirm that the file is fully written via the log file.
+            # TODO: SFS runs with 24-hr averaging of ocean output, which causes issues with restart checks,
+            # TODO: so we will skip them for now, and revisit this logic later
+            if [[ "${mom6_rst_ok}" == "YES" ]] && [[ "${FHOUT_OCN}" -le 6 ]]; then
+                fhout_ocn_by_2=$((FHOUT_OCN / 2))
+                hdate=$(date -u -d "${rdate:0:8} ${rdate:8:2} + ${fhout_ocn_by_2} hours" +"%Y%m%d%H")
+                # Also check for the next MOM6 history file (hdate + FHOUT_OCN hours)
+                hdatep1=$(date -u -d "${hdate:0:8} ${hdate:8:2} + ${FHOUT_OCN} hours" +"%Y%m%d%H")
+                for hfile in "ocn_${hdate:0:4}_${hdate:4:2}_${hdate:6:2}_${hdate:8:2}_00.nc" \
+                    "ocn_${hdatep1:0:4}_${hdatep1:4:2}_${hdatep1:6:2}_${hdatep1:8:2}_00.nc"; do
+                    # Tiled IO writes <file>.NNNN; require the full tile set
+                    if [[ "${MOM6_TILED_IO:-NO}" == "YES" ]]; then
+                        if ! MOM6_tiles_complete "${DATAoutput}/MOM6_OUTPUT/${hfile}"; then
                             mom6_rst_ok="NO"
                         fi
+                    elif [[ ! -f "${DATAoutput}/MOM6_OUTPUT/${hfile}" ]]; then
+                        mom6_rst_ok="NO"
                     fi
-                fi
+                done
             fi
             MOM6_RESTART_SETTING='r'
             MOM6_INIT_FROM_Z=True
