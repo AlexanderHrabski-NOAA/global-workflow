@@ -1,140 +1,136 @@
 #!/usr/bin/env python3
 """
-Compare two COMROOT/pslot directory trees (e.g. test runs _t1 and _t2).
-The top-level logs/ directory is ignored.
-With -c YYYYMMDDHH, only that cycle is compared (files under
-<run>.YYYYMMDD/HH/); otherwise all cycles are.
+Compare two COMROOT/pslot directory trees (e.g. test runs _t1 and _t2)
+to check that their output is bit-for-bit identical.
 
-Step 1: report files that exist in only one of the trees.
-Step 2: for files present in both, compare SHA-256 checksums and report
-        any that differ (i.e. are NOT bit-for-bit identical).
-Then a SUMMARY: files in only one tree, and files whose checksums differ,
-grouped by type (NetCDF, GRIB2, CSV, Other).
-Step 3: DETAILED ANALYSIS, each differing file under its own banner:
-        *.nc            whether nccmp.sh returned 0, plus the `ncdump -h` header diff (headers are compared
-                        right after the checksums and reported in the SUMMARY)
-        *.grb2          g2cmp.sh exit status (note: 1 means identical, see check_g2cmp)
-        *.csv           a unified diff
-Finally, a FOLLOW-UP section with a ready-to-run nccmp.sh / g2cmp.sh command for
-each file those scripts flagged. Diffs are colored (red = removed, green = added)
-when writing to a terminal.
-Files ending in .txt, .log, .tar, .tar.gz or .tgz are ignored entirely.
+What is compared:
+    Every file under each pslot, EXCEPT the top-level logs/ directory and
+    files ending in .txt or .log. (Archives and compressed files are compared.)
+    With -c YYYYMMDDHH, only that cycle (files under <run>.YYYYMMDD/HH/).
+
+How:
+    1. File existence: list files present in only one of the trees.
+    2. Content: for every file present in both trees, first compare file sizes
+       (different sizes mean different content, so no checksum is needed), then
+       compare SHA-256 checksums. THE COMPARISON LOGIC IS ALL IN compare_file() BELOW.
+    3. Diffs, for files that differ:
+           NetCDF (.nc, .nc4)   diff of the `ncdump -h` headers
+           any text file        diff of the contents (text = valid UTF-8, no NUL bytes;
+                                judged by content, not by extension)
+       Other binary files are listed but not examined further.
+    Steps 2 and 3 run in parallel, one task per file, on -j/--jobs threads.
+
+Output:
+    Progress messages go to stdout only.
+    The report goes to stdout AND to a log file (default:
+    compare_comroot_<pslot_1>_vs_<pslot_2>[_<cycle>].log in the current directory).
+    The report starts with an overview, then has one section per cycle containing
+    the file existence diff, the list of differing files, and the diffs. Within each
+    cycle, differing files and diffs are grouped by file extension. Files that are
+    not inside any cycle directory get their own section at the end.
+    The report is the same no matter how many jobs are used.
 
 Usage:
-    compare_comroot.py [-c YYYYMMDDHH] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [-l LOGFILE] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
 
 Requires Python 3.11+ (hashlib.file_digest).
 Exit status: 0 if the trees are identical, 1 otherwise.
 """
 
 import argparse
+import codecs
 import difflib
 import hashlib
 import os
-import shlex
 import subprocess
 import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 
-# The content-aware comparison scripts live next to this one.
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# File extension -> script used to look closer at files whose checksums differ.
 NETCDF_EXTENSIONS = (".nc", ".nc4")
-GRIB2_EXTENSIONS = (".grb2", ".grib2")
-CSV_EXTENSIONS = (".csv",)
-IGNORED_EXTENSIONS = (".txt", ".log", ".tar", ".tar.gz", ".tgz")  # not compared at all
+
+# Not compared at all
+IGNORED_EXTENSIONS = (".txt", ".log")
+IGNORED_TOP_LEVEL_DIRS = ("logs",)
+
+# Text files larger than this are not diffed (the diff is held in memory)
+MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
+
+# Label for files that are not inside any <run>.YYYYMMDD/HH/ directory
+NO_CYCLE = "no cycle"
 
 
-# ANSI colors, used only when writing to a terminal.
-USE_COLOR = sys.stdout.isatty()
-RED, GREEN, CYAN, BOLD = "31", "32", "36", "1"
+# =============================================================================
+# THE CORE: compare one file that exists in both trees
+# =============================================================================
+
+def checksum(path):
+    """Return the SHA-256 hex digest of a file's contents (needs Python 3.11+)."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def color(text, code):
-    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+@dataclass
+class FileResult:
+    rel_path: str
+    outcome: str        # "identical", "differ", or "unreadable"
+    reason: str = ""    # for "differ": "size" or "checksum"
+    detail: tuple = None  # (status, text) from compare_headers/compare_text, if any
+    error: str = ""     # for "unreadable"
 
 
-def print_indented(text, is_diff=False):
-    """Print text indented under its file, or '(no output)' if empty.
+def compare_file(rel_path, tree1, tree2):
+    """Compare one file present in both trees. Runs in a worker thread.
 
-    With is_diff, color removed lines red, added lines green, and hunk headers cyan.
+    1. If the file sizes differ, the files differ (no checksum needed).
+    2. Otherwise the files are "identical" only if their SHA-256 checksums are equal.
+    If the files differ, NetCDF files get a header diff and text files get a text diff.
+    An OSError (broken symlink, permission denied, ...) makes the file "unreadable",
+    which counts as a difference. Any other exception is deliberately NOT caught:
+    it stops the whole run, because a validation tool must never skip a file silently.
     """
-    text = text.strip("\n")
-    if not text:
-        print("    (no output)")
-        return
-    for line in text.splitlines():
-        if is_diff and line.startswith(("---", "+++")):
-            line = color(line, BOLD)
-        elif is_diff and line.startswith("-"):
-            line = color(line, RED)
-        elif is_diff and line.startswith("+"):
-            line = color(line, GREEN)
-        elif is_diff and line.startswith("@@"):
-            line = color(line, CYAN)
-        print("    " + line)
+    path1 = os.path.abspath(os.path.join(tree1, rel_path))
+    path2 = os.path.abspath(os.path.join(tree2, rel_path))
+
+    try:
+        if os.path.getsize(path1) != os.path.getsize(path2):
+            reason = "size"
+        elif checksum(path1) != checksum(path2):
+            reason = "checksum"
+        else:
+            return FileResult(rel_path, "identical")
+    except OSError as error:
+        return FileResult(rel_path, "unreadable", error=str(error))
+
+    detail = None
+    if is_netcdf(rel_path):
+        detail = compare_headers(path1, path2)
+    elif is_text(path1) and is_text(path2):
+        detail = compare_text(path1, path2)
+    return FileResult(rel_path, "differ", reason, detail)
 
 
-def print_subheader(title):
-    print("  " + color(f"--- {title} ---", CYAN))
-
-
-def run_quiet(script, path1, path2):
-    """Run one of the comparison scripts in this directory, discarding its
-    output, and return its exit status."""
-    result = subprocess.run([os.path.join(SCRIPT_DIR, script), path1, path2],
-                            capture_output=True, text=True)
-    return result.returncode
-
-
-def check_nccmp(path1, path2):
-    """nccmp.sh returns 0 when the data values are identical.
-
-    Returns True if the file needs follow-up (nccmp returned nonzero).
-    """
-    code = run_quiet("nccmp.sh", path1, path2)
-    print_subheader("nccmp.sh")
-    if code == 0:
-        print("    nccmp.sh returned 0: data values are IDENTICAL")
-        return False
-    print(color(f"    nccmp.sh returned {code} (NONZERO): "
-                "data values DIFFER or nccmp failed", RED))
-    return True
-
-
-def check_g2cmp(path1, path2):
-    """g2cmp.sh ends in `grep -v`, which inverts the usual meaning of its exit status:
-        1  grep kept no lines: no record had a correlation other than 1 (IDENTICAL)
-        0  grep kept lines:    at least one record differs
-        2+ grep (or the shell) failed
-    Note the pipeline's status is grep's, so a wgrib2 failure is not visible here.
-
-    Returns True if the file needs follow-up (anything but status 1).
-    """
-    code = run_quiet("g2cmp.sh", path1, path2)
-    print_subheader("g2cmp.sh")
-    if code == 1:
-        print("    g2cmp.sh returned 1: no records with correlation != 1 (IDENTICAL)")
-        return False
-    meaning = "some records DIFFER" if code == 0 else "g2cmp.sh failed"
-    print(color(f"    g2cmp.sh returned {code} (NONZERO is NOT the failure signal here; "
-                f"0 means records were flagged): {meaning}", RED))
-    return True
-
+# =============================================================================
+# Detail comparisons, for files that differ
+# =============================================================================
 
 def unified_diff(lines1, lines2, path1, path2):
-    """Return a unified diff of two lists of lines as text ('' if identical)."""
-    return "".join(difflib.unified_diff(lines1, lines2, fromfile=path1, tofile=path2))
+    """Return a unified diff of two lists of lines (without line endings) as text.
 
+    Returns '' if the lists are identical.
+    """
+    return "\n".join(difflib.unified_diff(lines1, lines2, fromfile=path1, tofile=path2,
+                                          lineterm=""))
+
+
+# Each detail comparison returns (status, text), where status is one of:
+#     "differ"       text is a unified diff
+#     "identical"    text is empty
+#     "unavailable"  the comparison could not be done; text says why
 
 def compare_headers(path1, path2):
-    """Compare the `ncdump -h` headers (dimensions, variables, attributes).
-
-    Returns (status, text), where status is one of:
-        "differ"       text is a unified diff of the two headers
-        "identical"    text is empty
-        "unavailable"  ncdump is not on PATH, or failed; text says why
-    """
+    """Compare the `ncdump -h` headers (dimensions, variables, attributes) of two NetCDF files."""
     headers = []
     for path in (path1, path2):
         try:
@@ -143,160 +139,268 @@ def compare_headers(path1, path2):
             return "unavailable", "ncdump not found on PATH (load a netcdf module)"
         if result.returncode != 0:
             return "unavailable", f"ncdump -h failed on {path}: {result.stderr.strip()}"
-        headers.append(result.stdout.splitlines(keepends=True))
+        headers.append(result.stdout.splitlines())
     diff = unified_diff(headers[0], headers[1], path1, path2)
     return ("differ", diff) if diff else ("identical", "")
 
 
-def print_header_result(header_result):
-    """Print a stored header comparison in the detailed analysis."""
-    status, text = header_result
-    print_subheader("ncdump -h diff")
-    if status == "differ":
-        print_indented(text, is_diff=True)
-    elif status == "identical":
-        print_indented("headers are identical")
-    else:
-        print_indented(text)
+def is_text(path):
+    """True if the start of the file looks like UTF-8 text (no NUL bytes, valid UTF-8)."""
+    with open(path, "rb") as f:
+        start = f.read(8192)
+    if b"\0" in start:
+        return False
+    try:
+        # The incremental decoder tolerates a multi-byte character cut off at the end.
+        codecs.getincrementaldecoder("utf-8")().decode(start, final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
-def diff_text(path1, path2):
-    """Print a unified diff of two text files."""
+def compare_text(path1, path2):
+    """Compare the contents of two text files."""
+    if max(os.path.getsize(path1), os.path.getsize(path2)) > MAX_TEXT_DIFF_BYTES:
+        return "unavailable", f"text file larger than {MAX_TEXT_DIFF_BYTES // 2**20} MB; diff skipped"
     contents = []
     for path in (path1, path2):
         with open(path, errors="replace") as f:
-            contents.append(f.readlines())
-    print_subheader("text diff")
-    print_indented(unified_diff(contents[0], contents[1], path1, path2), is_diff=True)
+            contents.append(f.read().splitlines())
+    diff = unified_diff(contents[0], contents[1], path1, path2)
+    return ("differ", diff) if diff else ("identical", "")
 
 
-def category(rel):
-    """Classify a file by extension: NetCDF, GRIB2, CSV, or Other."""
-    if rel.endswith(NETCDF_EXTENSIONS):
-        return "NetCDF"
-    if rel.endswith(GRIB2_EXTENSIONS):
-        return "GRIB2"
-    if rel.endswith(CSV_EXTENSIONS):
-        return "CSV"
-    return "Other"
+# =============================================================================
+# Finding and classifying files
+# =============================================================================
 
+def cycle_of(rel_path):
+    """Return the cycle (YYYYMMDDHH) a path belongs to, or NO_CYCLE.
 
-def deeper_compare(path1, path2, rel, header_result=None):
-    """For a file with differing checksums, look closer based on its category:
-        NetCDF   nccmp.sh exit status, plus the stored `ncdump -h` header diff
-        GRIB2    g2cmp.sh exit status
-        CSV      a unified text diff
-    Other files get no extra check.
-
-    Returns the name of the script to follow up with ("nccmp.sh" or "g2cmp.sh")
-    if it flagged the file, else None.
+    Cycle data lives under <run>.YYYYMMDD/HH/..., e.g. gdas.20211220/18/model/...
     """
-    kind = category(rel)
-    if kind == "NetCDF":
-        flagged = check_nccmp(path1, path2)
-        print_header_result(header_result)
-        return "nccmp.sh" if flagged else None
-    if kind == "GRIB2":
-        return "g2cmp.sh" if check_g2cmp(path1, path2) else None
-    if kind == "CSV":
-        diff_text(path1, path2)
-    return None
+    parts = rel_path.split(os.sep)
+    if len(parts) >= 3:
+        date = parts[0].rpartition(".")[2]
+        hour = parts[1]
+        if len(date) == 8 and date.isdigit() and len(hour) == 2 and hour.isdigit():
+            return date + hour
+    return NO_CYCLE
 
+
+def list_files(root, cycle=None):
+    """Return the set of file paths under root, relative to root, minus ignored ones.
+
+    If cycle (YYYYMMDDHH) is given, only files belonging to that cycle are included.
+    Symlinks are listed as files too (checksummed by what they point to; broken
+    links are reported as unreadable).
+    """
+    found = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        if dirpath == root:
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_TOP_LEVEL_DIRS]
+        for name in filenames:
+            if name.endswith(IGNORED_EXTENSIONS):
+                continue
+            rel_path = os.path.relpath(os.path.join(dirpath, name), root)
+            if cycle is None or cycle_of(rel_path) == cycle:
+                found.add(rel_path)
+    return found
+
+
+def is_netcdf(rel_path):
+    return rel_path.endswith(NETCDF_EXTENSIONS)
+
+
+def extension_of(rel_path):
+    """The file's extension (the part after the last dot), or "(none)"."""
+    return os.path.splitext(rel_path)[1] or "(none)"
+
+
+# =============================================================================
+# Collecting results, per cycle
+# =============================================================================
+
+@dataclass
+class CycleResult:
+    only_in_1: list = field(default_factory=list)   # files missing from tree 2
+    only_in_2: list = field(default_factory=list)   # files missing from tree 1
+    n_shared: int = 0                               # files present in both trees
+    mismatched: list = field(default_factory=list)  # shared files whose content differs
+    reasons: dict = field(default_factory=dict)     # file -> "size" or "checksum"
+    unreadable: list = field(default_factory=list)  # (file, error) for shared files
+    details: dict = field(default_factory=dict)     # file -> (status, text): NetCDF headers or text diff
+
+    def identical(self):
+        return not (self.only_in_1 or self.only_in_2 or self.mismatched or self.unreadable)
+
+
+def add_result(cycle_result, file_result):
+    """Record one FileResult. Called from the main thread only."""
+    cycle_result.n_shared += 1
+    if file_result.outcome == "differ":
+        cycle_result.mismatched.append(file_result.rel_path)
+        cycle_result.reasons[file_result.rel_path] = file_result.reason
+        if file_result.detail:
+            cycle_result.details[file_result.rel_path] = file_result.detail
+    elif file_result.outcome == "unreadable":
+        cycle_result.unreadable.append((file_result.rel_path, file_result.error))
+
+
+def ordered_cycles(results):
+    """Cycles in chronological order, with the NO_CYCLE section last."""
+    cycles = sorted(c for c in results if c != NO_CYCLE)
+    if NO_CYCLE in results:
+        cycles.append(NO_CYCLE)
+    return cycles
+
+
+# =============================================================================
+# The report: written to stdout (colored on a terminal) and to the log (plain)
+# =============================================================================
+
+RED, GREEN, CYAN, BOLD = "31", "32", "36", "1"  # ANSI color codes
 
 HEADER_LABELS = {"differ": "headers DIFFER",
                  "identical": "headers identical",
                  "unavailable": "headers not compared"}
 
 
-def print_banner(text):
-    """Print a prominent banner so each file's diffs are easy to tell apart."""
-    print()
-    print(color("=" * 78, BOLD))
-    print(color(text, BOLD))
-    print(color("=" * 78, BOLD))
+def status(message):
+    """A progress message about the utility itself: stdout only, never logged."""
+    print(message, flush=True)
 
 
-def print_summary(only_in_1, only_in_2, mismatched, errors, header_results):
-    """Final recap: missing files, then checksum mismatches grouped by category."""
-    print_banner("SUMMARY")
-    print(f"Files only in tree 1: {len(only_in_1)}")
-    for f in only_in_1:
-        print(f"  {f}")
-    print(f"Files only in tree 2: {len(only_in_2)}")
-    for f in only_in_2:
-        print(f"  {f}")
-    print(f"Files with different checksums: {len(mismatched)}")
-    for kind in ("NetCDF", "GRIB2", "CSV", "Other"):
-        group = [f for f in mismatched if category(f) == kind]
-        if group:
-            print(f"  {kind} ({len(group)}):")
+class Report:
+    """Writes every report line to stdout (colored, if a terminal) and to the log (plain)."""
+
+    def __init__(self, log_path):
+        self.log = open(log_path, "w")
+        self.use_color = sys.stdout.isatty()
+
+    def line(self, text="", code=None):
+        if code and self.use_color:
+            print(f"\033[{code}m{text}\033[0m")
+        else:
+            print(text)
+        self.log.write(text + "\n")
+
+    def banner(self, text):
+        self.line()
+        self.line("=" * 78, BOLD)
+        self.line(text, BOLD)
+        self.line("=" * 78, BOLD)
+
+    def subheader(self, title):
+        self.line()
+        self.line(f"  --- {title} ---", CYAN)
+
+    def diff(self, text, indent):
+        """Write a unified diff: removed lines red, added lines green, hunk headers cyan."""
+        for line in text.splitlines():
+            if line.startswith(("---", "+++")):
+                code = BOLD
+            elif line.startswith("-"):
+                code = RED
+            elif line.startswith("+"):
+                code = GREEN
+            elif line.startswith("@@"):
+                code = CYAN
+            else:
+                code = None
+            self.line(" " * indent + line, code)
+
+    def close(self):
+        self.log.close()
+
+
+def write_overview(report, tree1, tree2, cycle_filter, results):
+    report.banner("COMROOT COMPARISON")
+    report.line(f"Tree 1:  {tree1}")
+    report.line(f"Tree 2:  {tree2}")
+    report.line(f"Cycles:  {cycle_filter or 'all'}")
+    report.line("Ignored: top-level " + ", ".join(d + "/" for d in IGNORED_TOP_LEVEL_DIRS)
+                + "; files ending in " + ", ".join(IGNORED_EXTENSIONS))
+    report.line()
+    report.line(f"  {'Cycle':<10}  {'Only in 1':>9}  {'Only in 2':>9}  "
+                f"{'Content differs':>16}  {'Unreadable':>10}")
+    for cycle in ordered_cycles(results):
+        r = results[cycle]
+        verdict = "identical" if r.identical() else "DIFFER"
+        report.line(f"  {cycle:<10}  {len(r.only_in_1):>9}  {len(r.only_in_2):>9}  "
+                    f"{len(r.mismatched):>16}  {len(r.unreadable):>10}  {verdict}",
+                    None if r.identical() else RED)
+
+
+def write_cycle(report, cycle, r):
+    report.banner("FILES OUTSIDE ANY CYCLE" if cycle == NO_CYCLE else f"CYCLE {cycle}")
+
+    # ---- File existence ----
+    report.subheader("File existence")
+    report.line(f"  Only in tree 1: {len(r.only_in_1)}")
+    for f in r.only_in_1:
+        report.line(f"    {f}")
+    report.line(f"  Only in tree 2: {len(r.only_in_2)}")
+    for f in r.only_in_2:
+        report.line(f"    {f}")
+
+    # ---- Differing files, grouped by extension ----
+    report.subheader("Content (size, then checksum)")
+    report.line(f"  Shared files: {r.n_shared}    different: {len(r.mismatched)}"
+                f"    unreadable: {len(r.unreadable)}")
+    for ext, group in group_by_extension(r.mismatched):
+        report.line(f"  {ext} ({len(group)}):")
+        for f in group:
+            notes = [f"{r.reasons[f]} differs"]
+            if is_netcdf(f):
+                notes.append(HEADER_LABELS[r.details[f][0]])
+            report.line(f"    {f}  [{', '.join(notes)}]")
+    if r.unreadable:
+        report.line(f"  Unreadable ({len(r.unreadable)}):")
+        for f, error in r.unreadable:
+            report.line(f"    {f}: {error}")
+
+    # ---- Diffs: NetCDF header diffs and text diffs, grouped by extension ----
+    if r.details:
+        report.subheader("Diffs")
+        num = 0
+        for ext, group in group_by_extension(r.details):
+            report.line()
+            report.line(f"  {ext} ({len(group)})", BOLD)
             for f in group:
-                if kind == "NetCDF":
-                    print(f"    {f}  [{HEADER_LABELS[header_results[f][0]]}]")
+                num += 1
+                what = "ncdump -h diff" if is_netcdf(f) else "text diff"
+                report.line()
+                report.line(f"  [{num}/{len(r.details)}] {f}  ({what})", BOLD)
+                detail_status, text = r.details[f]
+                if detail_status == "differ":
+                    report.diff(text, indent=6)
+                elif detail_status == "identical":
+                    if is_netcdf(f):
+                        report.line("      headers are identical (dimensions, variables and attributes "
+                                    "match); the files differ elsewhere, e.g. in the data values")
+                    else:
+                        report.line("      no line differences (only line endings or the final "
+                                    "newline differ)")
                 else:
-                    print(f"    {f}")
-    if errors:
-        print(f"Files that could not be read: {len(errors)}")
-        for f, e in errors:
-            print(f"  {f}: {e}")
-    print()
+                    report.line(f"      {text}")
 
 
-def print_followups(followups):
-    """List a ready-to-run command for each file a comparison script flagged."""
-    print_banner("FOLLOW-UP")
-    if not followups:
-        print("No files were flagged by nccmp.sh or g2cmp.sh.")
-        print()
-        return
-    print(color(f"Files flagged by nccmp.sh / g2cmp.sh: {len(followups)}", RED))
-    print("  Explore any of them with:")
-    for script, path1, path2 in followups:
-        print(f"    {shlex.quote(os.path.join(SCRIPT_DIR, script))} "
-              f"{shlex.quote(path1)} {shlex.quote(path2)}")
-    print()
+def group_by_extension(files):
+    """Group files by extension: a list of (extension, sorted files), sorted by extension."""
+    groups = defaultdict(list)
+    for f in files:
+        groups[extension_of(f)].append(f)
+    return [(ext, sorted(groups[ext])) for ext in sorted(groups)]
 
 
-def in_cycle(rel_path, cycle):
-    """True if a path (relative to COMROOT/pslot) belongs to the given cycle.
+# =============================================================================
+# Main
+# =============================================================================
 
-    Cycle data lives under <run>.YYYYMMDD/HH/...
-    e.g. gfs.20210323/18/model/...
-    Anything else (e.g. top-level files) belongs to no cycle.
-    """
-    parts = rel_path.split(os.sep)
-    date, hour = cycle[:8], cycle[8:]
-    return len(parts) >= 2 and parts[0].endswith("." + date) and parts[1] == hour
-
-
-def list_files(root, cycle=None):
-    """Return the set of file paths under root, relative to root.
-
-    If cycle (YYYYMMDDHH) is given, only files belonging to that cycle
-    are included; otherwise all files are included.
-
-    Symlinks are listed as files too (they are compared by what they
-    point to when checksummed; broken links are reported as errors).
-    """
-    found = set()
-    for dirpath, dirnames, filenames in os.walk(root):
-        # Ignore the top-level logs/ directory (job logs differ run to run)
-        if dirpath == root:
-            dirnames[:] = [d for d in dirnames if d != "logs"]
-        for name in filenames:
-            if name.endswith(IGNORED_EXTENSIONS):
-                continue
-            full_path = os.path.join(dirpath, name)
-            rel_path = os.path.relpath(full_path, root)
-            if cycle is None or in_cycle(rel_path, cycle):
-                found.add(rel_path)
-    return found
-
-
-def checksum(path):
-    """Return the SHA-256 hex digest of a file's contents (needs Python 3.11+)."""
-    with open(path, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+def default_jobs():
+    """A modest default that respects the CPUs this job is allowed to use."""
+    return min(8, len(os.sched_getaffinity(0)))
 
 
 def main():
@@ -306,6 +410,11 @@ def main():
     parser.add_argument("tree2", help="second COMROOT/pslot directory")
     parser.add_argument("-c", "--cycle", metavar="YYYYMMDDHH",
                         help="only compare this cycle (default: all cycles)")
+    parser.add_argument("-j", "--jobs", type=int, default=default_jobs(),
+                        help="number of files to compare in parallel (default: %(default)s)")
+    parser.add_argument("-l", "--log", metavar="LOGFILE",
+                        help="where to write the report (default: "
+                             "compare_comroot_<pslot_1>_vs_<pslot_2>[_<cycle>].log)")
     args = parser.parse_args()
 
     for tree in (args.tree1, args.tree2):
@@ -313,72 +422,56 @@ def main():
             sys.exit(f"ERROR: not a directory: {tree}")
     if args.cycle and not (len(args.cycle) == 10 and args.cycle.isdigit()):
         sys.exit(f"ERROR: cycle must be YYYYMMDDHH, got: {args.cycle}")
+    if args.jobs < 1:
+        sys.exit(f"ERROR: --jobs must be at least 1, got: {args.jobs}")
 
+    log_path = args.log
+    if log_path is None:
+        pslot1 = os.path.basename(os.path.normpath(args.tree1))
+        pslot2 = os.path.basename(os.path.normpath(args.tree2))
+        log_path = f"compare_comroot_{pslot1}_vs_{pslot2}"
+        log_path += f"_{args.cycle}.log" if args.cycle else ".log"
+
+    # ---- Step 1: file existence ----
+    status("Listing files...")
     files1 = list_files(args.tree1, args.cycle)
     files2 = list_files(args.tree2, args.cycle)
+    status(f"Found {len(files1)} files in tree 1 and {len(files2)} files in tree 2")
 
-    # ---- Step 1: compare by file existence --------------------------------
-    only_in_1 = sorted(files1 - files2)
-    only_in_2 = sorted(files2 - files1)
+    results = defaultdict(CycleResult)  # cycle -> CycleResult
+    for f in sorted(files1 - files2):
+        results[cycle_of(f)].only_in_1.append(f)
+    for f in sorted(files2 - files1):
+        results[cycle_of(f)].only_in_2.append(f)
+
+    # ---- Steps 2 and 3: compare every shared file, in parallel ----
+    # Workers only compute; this thread alone records the results.
     shared = sorted(files1 & files2)
+    status(f"Comparing {len(shared)} shared files using {args.jobs} jobs...")
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(compare_file, f, args.tree1, args.tree2) for f in shared]
+        for num, future in enumerate(as_completed(futures), start=1):
+            file_result = future.result()  # re-raises any unexpected error from the worker
+            add_result(results[cycle_of(file_result.rel_path)], file_result)
+            status(f"({num}/{len(shared)}) {file_result.outcome}: {file_result.rel_path}")
 
-    print(f"Tree 1: {args.tree1} ({len(files1)} files)")
-    print(f"Tree 2: {args.tree2} ({len(files2)} files)")
-    print()
+    # Files finish in any order; sort so the report does not depend on that.
+    for r in results.values():
+        r.mismatched.sort()
+        r.unreadable.sort()
 
-    print(f"Files only in tree 1: {len(only_in_1)}")
-    for f in only_in_1:
-        print(f"  {f}")
-    print(f"Files only in tree 2: {len(only_in_2)}")
-    for f in only_in_2:
-        print(f"  {f}")
-    print()
+    # ---- Write the report (to stdout and the log) ----
+    identical = all(r.identical() for r in results.values())
+    report = Report(log_path)
+    write_overview(report, args.tree1, args.tree2, args.cycle, results)
+    for cycle in ordered_cycles(results):
+        write_cycle(report, cycle, results[cycle])
+    report.line()
+    report.line("RESULT: trees are bit-for-bit IDENTICAL" if identical
+                else "RESULT: trees DIFFER", BOLD)
+    report.close()
 
-    # ---- Step 2: compare checksums of shared files ------------------------
-    mismatched = []
-    errors = []
-    for num,rel in enumerate(shared):
-        print(f"Comparing checksums for {rel}... ({num+1}/{len(shared)})")
-        try:
-            if checksum(os.path.join(args.tree1, rel)) != checksum(os.path.join(args.tree2, rel)):
-                mismatched.append(rel)
-        except OSError as e:  # e.g. broken symlink, permission denied
-            errors.append((rel, e))
-
-    print()
-    print(f"Shared files: {len(shared)}")
-    print(f"Shared files with DIFFERENT checksums: {len(mismatched)}")
-
-    # ---- Compare headers of NetCDF files with differing checksums ----------
-    # Stored now so the summary can report them and the analysis can show the diffs.
-    header_results = {}
-    netcdf_mismatched = [rel for rel in mismatched if category(rel) == "NetCDF"]
-    for num, rel in enumerate(netcdf_mismatched, start=1):
-        print(f"Comparing headers for {rel}... ({num}/{len(netcdf_mismatched)})")
-        header_results[rel] = compare_headers(os.path.abspath(os.path.join(args.tree1, rel)),
-                                              os.path.abspath(os.path.join(args.tree2, rel)))
-
-    # ---- Summary first, then the detailed analysis ------------------------
-    print_summary(only_in_1, only_in_2, mismatched, errors, header_results)
-
-    # ---- Step 3: look closer at each file that differs --------------------
-    # Informational only: the checksum mismatch already counts as a difference.
-    followups = []  # (script, path1, path2) for files flagged by nccmp.sh / g2cmp.sh
-    if mismatched:
-        print_banner("DETAILED ANALYSIS")
-    for num, rel in enumerate(mismatched, start=1):
-        print_banner(f"[{num}/{len(mismatched)}] {category(rel)}: {rel}")
-        path1 = os.path.abspath(os.path.join(args.tree1, rel))
-        path2 = os.path.abspath(os.path.join(args.tree2, rel))
-        flagged_by = deeper_compare(path1, path2, rel, header_results.get(rel))
-        if flagged_by:
-            followups.append((flagged_by, path1, path2))
-    print_followups(followups)
-
-    # ---- Verdict ----------------------------------------------------------
-    identical = not (only_in_1 or only_in_2 or mismatched or errors)
-    print("RESULT: trees are bit-for-bit IDENTICAL" if identical
-          else "RESULT: trees DIFFER")
+    status(f"Report written to {log_path}")
     return 0 if identical else 1
 
 
