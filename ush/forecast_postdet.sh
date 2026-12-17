@@ -916,9 +916,17 @@ MOM6_out() {
         fi
 
         if [[ "${MOM6_TILED_IO:-NO}" == "YES" ]]; then
-            # Each mppnccombine holds ~one whole 8 km file in memory and run_mpmd packs tasks
-            # onto one node, so cap concurrency (RTOFS spreads them with sleep padding instead).
-            max_tasks_per_node="${MOM6_COMBINE_MAX_TASKS:-8}" "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
+            # Each mppnccombine holds ~one whole output file in memory. srun's defaults (one task per
+            # node, ~1.9 GB step memory) OOM-killed the combines, so run them all as one step, packed
+            # MOM6_COMBINE_TASKS_PER_NODE per node, each with MOM6_COMBINE_MEM_PER_TASK.
+            local ncombine nodes combine_opt="${mpmd_opt:-}"
+            ncombine=$(wc -l < "${cmdfile}")
+            if [[ "${launcher:-}" =~ ^srun ]]; then
+                nodes=$(((ncombine + ${MOM6_COMBINE_TASKS_PER_NODE:-8} - 1) / ${MOM6_COMBINE_TASKS_PER_NODE:-8}))
+                nodes=$((nodes < ${SLURM_JOB_NUM_NODES:-1} ? nodes : ${SLURM_JOB_NUM_NODES:-1}))
+                combine_opt+=" -N ${nodes} --mem-per-cpu=${MOM6_COMBINE_MEM_PER_TASK:-12G}"
+            fi
+            mpmd_opt="${combine_opt}" max_tasks_per_node="${ncombine}" "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
         else
             "${USHglobal}/run_mpmd.sh" "${cmdfile}" && true
         fi
