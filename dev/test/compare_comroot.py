@@ -22,16 +22,18 @@ How:
 
 Output:
     Progress messages go to stdout only.
-    The report goes to stdout AND to a log file (default:
-    compare_comroot_<pslot_1>_vs_<pslot_2>[_<cycle>].log in the current directory).
-    The report starts with an overview, then has one section per cycle containing
-    the file existence diff, the list of differing files, and the diffs. Within each
-    cycle, differing files and diffs are grouped by file extension. Files that are
-    not inside any cycle directory get their own section at the end.
-    The report is the same no matter how many jobs are used.
+    Logs are written under <global-workflow root>/logs/comroot-compare/<pslot_1>_vs_<pslot_2>/:
+        summary.log     overview, then per cycle: file existence and the list of
+                        differing files (no diffs). Also printed to stdout.
+        <cycle>.diff    one per cycle: that cycle's summary, the number of differing
+                        files, which file types are diffable and how many files are,
+                        then the diffs. Files not inside any cycle directory go in
+                        no_cycle.diff. Within a cycle, differing files and diffs are
+                        grouped by file extension.
+    The logs are the same no matter how many jobs are used.
 
 Usage:
-    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [-l LOGFILE] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
 
 Requires Python 3.11+ (hashlib.file_digest).
 Exit status: 0 if the trees are identical, 1 otherwise.
@@ -59,6 +61,20 @@ MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 
 # Label for files that are not inside any <run>.YYYYMMDD/HH/ directory
 NO_CYCLE = "no cycle"
+
+
+def find_gw_root():
+    """The global-workflow root: $HOMEglobal if set, else git rev-parse from this script's directory
+    (the same approach as dev/ush/gw_setup.sh and load_modules.sh)."""
+    if os.environ.get("HOMEglobal"):
+        return os.environ["HOMEglobal"]
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    try:
+        return subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=script_dir,
+                              capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        sys.exit("ERROR: unable to determine the global-workflow root: set HOMEglobal "
+                 "or run from a git checkout")
 
 
 # =============================================================================
@@ -272,17 +288,19 @@ def status(message):
 
 
 class Report:
-    """Writes every report line to stdout (colored, if a terminal) and to the log (plain)."""
+    """Writes every line to a log file (plain) and, if echo is set, to stdout (colored, if a terminal)."""
 
-    def __init__(self, log_path):
+    def __init__(self, log_path, echo):
         self.log = open(log_path, "w")
+        self.echo = echo
         self.use_color = sys.stdout.isatty()
 
     def line(self, text="", code=None):
-        if code and self.use_color:
-            print(f"\033[{code}m{text}\033[0m")
-        else:
-            print(text)
+        if self.echo:
+            if code and self.use_color:
+                print(f"\033[{code}m{text}\033[0m")
+            else:
+                print(text)
         self.log.write(text + "\n")
 
     def banner(self, text):
@@ -332,7 +350,8 @@ def write_overview(report, tree1, tree2, cycle_filter, results):
                     None if r.identical() else RED)
 
 
-def write_cycle(report, cycle, r):
+def write_cycle_summary(report, cycle, r):
+    """The per-cycle summary: file existence and the differing files (no diffs)."""
     report.banner("FILES OUTSIDE ANY CYCLE" if cycle == NO_CYCLE else f"CYCLE {cycle}")
 
     # ---- File existence ----
@@ -345,7 +364,7 @@ def write_cycle(report, cycle, r):
         report.line(f"    {f}")
 
     # ---- Differing files, grouped by extension ----
-    report.subheader("Content (size, then checksum)")
+    report.subheader("Content")
     report.line(f"  Shared files: {r.n_shared}    different: {len(r.mismatched)}"
                 f"    unreadable: {len(r.unreadable)}")
     for ext, group in group_by_extension(r.mismatched):
@@ -360,30 +379,40 @@ def write_cycle(report, cycle, r):
         for f, error in r.unreadable:
             report.line(f"    {f}: {error}")
 
-    # ---- Diffs: NetCDF header diffs and text diffs, grouped by extension ----
-    if r.details:
-        report.subheader("Diffs")
-        num = 0
-        for ext, group in group_by_extension(r.details):
+
+def write_cycle_diffs(report, r):
+    """Counts of differing and diffable files, then the diffs, grouped by extension."""
+    n_netcdf = sum(1 for f in r.details if is_netcdf(f))
+    n_text = len(r.details) - n_netcdf
+    report.banner("DIFFS")
+    report.line(f"  Total different files: {len(r.mismatched)}")
+    report.line(f"  Diffable files: {len(r.details)}")
+    report.line(f"    NetCDF ({', '.join(NETCDF_EXTENSIONS)}), ncdump -h header diff: {n_netcdf}")
+    report.line(f"    text files, content diff: {n_text}")
+    report.line(f"  Not diffable (other binary): {len(r.mismatched) - len(r.details)}")
+    if not r.details:
+        return
+    num = 0
+    for ext, group in group_by_extension(r.details):
+        report.line()
+        report.line(f"  {ext} ({len(group)})", BOLD)
+        for f in group:
+            num += 1
+            what = "ncdump -h diff" if is_netcdf(f) else "text diff"
             report.line()
-            report.line(f"  {ext} ({len(group)})", BOLD)
-            for f in group:
-                num += 1
-                what = "ncdump -h diff" if is_netcdf(f) else "text diff"
-                report.line()
-                report.line(f"  [{num}/{len(r.details)}] {f}  ({what})", BOLD)
-                detail_status, text = r.details[f]
-                if detail_status == "differ":
-                    report.diff(text, indent=6)
-                elif detail_status == "identical":
-                    if is_netcdf(f):
-                        report.line("      headers are identical (dimensions, variables and attributes "
-                                    "match); the files differ elsewhere, e.g. in the data values")
-                    else:
-                        report.line("      no line differences (only line endings or the final "
-                                    "newline differ)")
+            report.line(f"  [{num}/{len(r.details)}] {f}  ({what})", BOLD)
+            detail_status, text = r.details[f]
+            if detail_status == "differ":
+                report.diff(text, indent=6)
+            elif detail_status == "identical":
+                if is_netcdf(f):
+                    report.line("      headers are identical (dimensions, variables and attributes "
+                                "match); the files differ elsewhere, e.g. in the data values")
                 else:
-                    report.line(f"      {text}")
+                    report.line("      no line differences (only line endings or the final "
+                                "newline differ)")
+            else:
+                report.line(f"      {text}")
 
 
 def group_by_extension(files):
@@ -412,9 +441,6 @@ def main():
                         help="only compare this cycle (default: all cycles)")
     parser.add_argument("-j", "--jobs", type=int, default=default_jobs(),
                         help="number of files to compare in parallel (default: %(default)s)")
-    parser.add_argument("-l", "--log", metavar="LOGFILE",
-                        help="where to write the report (default: "
-                             "compare_comroot_<pslot_1>_vs_<pslot_2>[_<cycle>].log)")
     args = parser.parse_args()
 
     for tree in (args.tree1, args.tree2):
@@ -425,12 +451,10 @@ def main():
     if args.jobs < 1:
         sys.exit(f"ERROR: --jobs must be at least 1, got: {args.jobs}")
 
-    log_path = args.log
-    if log_path is None:
-        pslot1 = os.path.basename(os.path.normpath(args.tree1))
-        pslot2 = os.path.basename(os.path.normpath(args.tree2))
-        log_path = f"compare_comroot_{pslot1}_vs_{pslot2}"
-        log_path += f"_{args.cycle}.log" if args.cycle else ".log"
+    pslot1 = os.path.basename(os.path.normpath(args.tree1))
+    pslot2 = os.path.basename(os.path.normpath(args.tree2))
+    log_dir = os.path.join(find_gw_root(), "logs", "comroot-compare", f"{pslot1}_vs_{pslot2}")
+    os.makedirs(log_dir, exist_ok=True)
 
     # ---- Step 1: file existence ----
     status("Listing files...")
@@ -462,16 +486,24 @@ def main():
 
     # ---- Write the report (to stdout and the log) ----
     identical = all(r.identical() for r in results.values())
-    report = Report(log_path)
+    report = Report(os.path.join(log_dir, "summary.log"), echo=True)
     write_overview(report, args.tree1, args.tree2, args.cycle, results)
     for cycle in ordered_cycles(results):
-        write_cycle(report, cycle, results[cycle])
+        write_cycle_summary(report, cycle, results[cycle])
     report.line()
     report.line("RESULT: trees are bit-for-bit IDENTICAL" if identical
                 else "RESULT: trees DIFFER", BOLD)
     report.close()
 
-    status(f"Report written to {log_path}")
+
+    # One .diff file per cycle: that cycle's summary, then its diffs (file only, not stdout)
+    for cycle in ordered_cycles(results):
+        diff_report = Report(os.path.join(log_dir, f"{cycle.replace(' ', '_')}.diff"), echo=False)
+        write_cycle_summary(diff_report, cycle, results[cycle])
+        write_cycle_diffs(diff_report, results[cycle])
+        diff_report.close()
+
+    status(f"Logs written to {log_dir}")
     return 0 if identical else 1
 
 
