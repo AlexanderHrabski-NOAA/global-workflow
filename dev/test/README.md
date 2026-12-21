@@ -1,6 +1,9 @@
 # Global workflow comparison tools
 A collection of tools to compare two different global workflow experiments for bitwise identicality.
 
+Full documentation, including how to choose between the tools, is in the contributor's guide:
+`docs/source/contributor_guide/developer_tools.rst` (built as "Developer Tools").
+
 ## Disclaimer
 
 These tools are still a work-in-progress. Use at your own risk. There is no guarantee every relevant file will be compared (but feel free to make a pull request adding more).
@@ -8,6 +11,22 @@ These tools are still a work-in-progress. Use at your own risk. There is no guar
 # Usage
 
 ## Quick start
+### To compare two whole COMROOT/pslot trees, bit for bit
+```
+./compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+```
+Reports files present in only one tree and files whose content differs, with `ncdump -h` header diffs and
+per-variable value differences for NetCDF, per-record value differences for GRIB2 (via `wgrib2`), and text diffs for
+text files (`--skip-netcdf-data` and `--skip-grib2-data` skip the value comparisons). Logs are written to `<global-workflow root>/logs/comroot-compare/`. The exit status is 0 if the
+trees are identical and 1 otherwise. Requires Python 3.11+.
+
+### To compare a single pair of files
+```
+./nccmp.sh file1.nc file2.nc        # NetCDF
+./g2cmp.sh file1.grib2 file2.grib2  # GRIB2 (prints only records that differ)
+./f90nmlcmp.sh nml1 nml2            # Fortran namelists
+```
+
 ### To compare two UFS run directories
 ```
 ./diff_UFS_rundir.sh dirA dirB
@@ -34,7 +53,7 @@ Where:
 
 ## Description
 
-There are currently two tools included in this package:
+The following two tools compare selected files (see above for the whole-tree and single-file tools):
 * `diff_UFS_rundir.sh` will compare two UFS run directories (must have retained them by setting `KEEPDATA` to `NO` in config.base)
 * `diff_ROTDIR.sh` will compare entire ROTDIRs
 

@@ -12,4 +12,5 @@ Table of Contents
 
    development.rst
    testing.rst
+   developer_tools.rst
    wave.rst

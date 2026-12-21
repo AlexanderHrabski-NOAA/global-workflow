@@ -756,6 +756,7 @@ Related Documentation
 * :doc:`development` - Contributing guidelines and development workflow
 * :doc:`../user_guide/job_descriptions` - Job descriptions and workflow structure
 * :doc:`../user_guide/configure` - Configuration switches and options
+* :doc:`developer_tools` - Developer tools, including output comparison utilities
 
 Directory Reference
 ===================
