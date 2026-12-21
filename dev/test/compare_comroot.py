@@ -14,7 +14,14 @@ How:
        (different sizes mean different content, so no checksum is needed), then
        compare SHA-256 checksums. THE COMPARISON LOGIC IS ALL IN compare_file() BELOW.
     3. Diffs, for files that differ:
-           NetCDF (.nc, .nc4)   diff of the `ncdump -h` headers
+           NetCDF (.nc, .nc4)   diff of the `ncdump -h` headers, and a comparison of
+                                every variable's values (number of differing values and
+                                the largest absolute difference); skip the latter with
+                                --skip-netcdf-data
+           GRIB2 file           comparison of the values of every record, using wgrib2
+                                (number of differing values and the largest absolute
+                                difference); skip it with --skip-grib2-data. A GRIB2 file
+                                is recognized by its content ("GRIB" ... edition 2).
            any text file        diff of the contents (text = valid UTF-8, no NUL bytes;
                                 judged by content, not by extension)
        Other binary files are listed but not examined further.
@@ -33,9 +40,12 @@ Output:
     The logs are the same no matter how many jobs are used.
 
 Usage:
-    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
 
-Requires Python 3.11+ (hashlib.file_digest).
+Requires Python 3.11+ (hashlib.file_digest). The NetCDF header diff needs `ncdump` on the PATH and
+the NetCDF value comparison needs the netCDF4 Python module; the GRIB2 comparison needs wgrib2
+($WGRIB2 if set, else wgrib2 on the PATH) and numpy. Without them those comparisons are reported
+as "not compared" and everything else still works.
 Exit status: 0 if the trees are identical, 1 otherwise.
 """
 
@@ -43,9 +53,12 @@ import argparse
 import codecs
 import difflib
 import hashlib
+import math
 import os
+import struct
 import subprocess
 import sys
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -58,6 +71,15 @@ IGNORED_TOP_LEVEL_DIRS = ("logs",)
 
 # Text files larger than this are not diffed (the diff is held in memory)
 MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
+
+# NetCDF variables are read and compared in pieces of about this many bytes per file
+NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
+
+# wgrib2 writes this value (9.999e20) for points that are undefined (masked by a bitmap)
+GRIB2_UNDEFINED_LIMIT = 9.9e20
+
+# The netCDF-C library is not thread-safe, so only one thread at a time may use it
+NETCDF_LOCK = threading.Lock()
 
 # Label for files that are not inside any <run>.YYYYMMDD/HH/ directory
 NO_CYCLE = "no cycle"
@@ -93,15 +115,19 @@ class FileResult:
     outcome: str        # "identical", "differ", or "unreadable"
     reason: str = ""    # for "differ": "size" or "checksum"
     detail: tuple = None  # (status, text) from compare_headers/compare_text, if any
+    data_detail: tuple = None  # (status, text) from compare_data, for NetCDF files, if requested
+    grib2: bool = False   # detail is a GRIB2 record comparison (compare_grib2)
     error: str = ""     # for "unreadable"
 
 
-def compare_file(rel_path, tree1, tree2):
+def compare_file(rel_path, tree1, tree2, netcdf_data=True, grib2_data=True):
     """Compare one file present in both trees. Runs in a worker thread.
 
     1. If the file sizes differ, the files differ (no checksum needed).
     2. Otherwise the files are "identical" only if their SHA-256 checksums are equal.
-    If the files differ, NetCDF files get a header diff and text files get a text diff.
+    If the files differ, NetCDF files get a header diff and (if netcdf_data is true) a
+    comparison of their variables' values, GRIB2 files get (if grib2_data is true) a
+    comparison of their records' values, and text files get a text diff.
     An OSError (broken symlink, permission denied, ...) makes the file "unreadable",
     which counts as a difference. Any other exception is deliberately NOT caught:
     it stops the whole run, because a validation tool must never skip a file silently.
@@ -119,12 +145,19 @@ def compare_file(rel_path, tree1, tree2):
     except OSError as error:
         return FileResult(rel_path, "unreadable", error=str(error))
 
-    detail = None
+    detail = data_detail = None
+    grib2 = False
     if is_netcdf(rel_path):
         detail = compare_headers(path1, path2)
+        if netcdf_data:
+            data_detail = compare_data(path1, path2)
+    elif is_grib2(path1) and is_grib2(path2):
+        if grib2_data:
+            detail = compare_grib2(path1, path2)
+            grib2 = True
     elif is_text(path1) and is_text(path2):
         detail = compare_text(path1, path2)
-    return FileResult(rel_path, "differ", reason, detail)
+    return FileResult(rel_path, "differ", reason, detail, data_detail, grib2)
 
 
 # =============================================================================
@@ -158,6 +191,281 @@ def compare_headers(path1, path2):
         headers.append(result.stdout.splitlines())
     diff = unified_diff(headers[0], headers[1], path1, path2)
     return ("differ", diff) if diff else ("identical", "")
+
+
+def netcdf_variables(group, prefix=""):
+    """Return {path: variable} for every variable in a NetCDF group and its subgroups."""
+    found = {prefix + name: var for name, var in group.variables.items()}
+    for name, subgroup in group.groups.items():
+        found.update(netcdf_variables(subgroup, f"{prefix}{name}/"))
+    return found
+
+
+def chunk_indices(shape, itemsize):
+    """Indices that cover a variable of this shape in pieces of about NETCDF_CHUNK_BYTES.
+
+    The pieces are slices along the first dimension; a scalar is a single piece.
+    """
+    if not shape:
+        yield Ellipsis
+        return
+    row_bytes = max(itemsize * math.prod(shape[1:]), 1)
+    step = max(1, NETCDF_CHUNK_BYTES // row_bytes)
+    for start in range(0, shape[0], step):
+        yield slice(start, min(start + step, shape[0]))
+
+
+def compare_variable(name, var1, var2, np):
+    """Compare the values of one NetCDF variable in two files.
+
+    Returns a one-line description of how they differ, or None if all values are equal.
+    Numbers are compared exactly (NaN equals NaN; -0.0 equals 0.0). Values are read in
+    pieces so that large variables do not have to fit in memory.
+    """
+    label = f"{name}({', '.join(var1.dimensions)})"
+    if var1.shape != var2.shape:
+        return f"{label}: shape differs, {var1.shape} vs {var2.shape}"
+
+    numeric = all(isinstance(v.datatype, np.dtype) and v.datatype.kind in "iuf" for v in (var1, var2))
+    if not numeric:
+        # strings, characters, compound and variable-length types: equal or not
+        try:
+            same = np.asarray(var1[...]).tolist() == np.asarray(var2[...]).tolist()
+        except ValueError:
+            return f"{label}: values not compared (unsupported data type {var1.datatype})"
+        return None if same else f"{label}: values differ"
+
+    n_total = n_differ = n_nonfinite = 0
+    largest = None
+    for index in chunk_indices(var1.shape, var1.dtype.itemsize):
+        a = np.asarray(var1[index])
+        b = np.asarray(var2[index])
+        equal = a == b  # in the stored types, so large integers are not rounded
+        if a.dtype.kind == "f" and b.dtype.kind == "f":
+            equal |= np.isnan(a) & np.isnan(b)
+        n_total += a.size
+        unequal = ~equal
+        count = int(unequal.sum())
+        if count:
+            n_differ += count
+            with np.errstate(invalid="ignore"):
+                difference = np.abs(a[unequal].astype(np.float64) - b[unequal].astype(np.float64))
+            not_a_number = np.isnan(difference)  # one side NaN, or opposite infinities
+            n_nonfinite += int(not_a_number.sum())
+            if not not_a_number.all():
+                # Magnitudes are computed in float64, so for integers beyond 2**53 a real difference can
+                # round to 0; the count of differing values is still exact. Report only positive maxima.
+                biggest = float(difference[~not_a_number].max())
+                if biggest > 0:
+                    largest = biggest if largest is None else max(largest, biggest)
+    if not n_differ:
+        return None
+    text = f"{label}: {n_differ} of {n_total} values differ"
+    if largest is not None:
+        text += f", max abs difference {largest:.6g}"
+    if n_nonfinite:
+        text += f", {n_nonfinite} NaN/Inf mismatches"
+    if var1.dtype != var2.dtype:
+        text += f" [types differ: {var1.dtype} vs {var2.dtype}]"
+    return text
+
+
+def compare_data(path1, path2):
+    """Compare the values of every variable in two NetCDF files (`ncdump -h` shows only the metadata).
+
+    Returns (status, text) like the other detail comparisons: "differ" with one line per
+    differing variable, "identical" if every value is equal (the files then differ only in
+    how they are stored, e.g. compression, chunking, or the sign of a zero), or "unavailable".
+    Attributes are not compared here; the header diff covers them.
+    """
+    try:
+        import netCDF4
+        import numpy
+    except ImportError:
+        return "unavailable", "the netCDF4 Python module was not found (pip install netCDF4)"
+
+    lines = []
+    datasets = []
+    try:
+        with NETCDF_LOCK:
+            for path in (path1, path2):
+                datasets.append(netCDF4.Dataset(path, "r"))
+                datasets[-1].set_auto_maskandscale(False)  # compare the stored values
+            vars1, vars2 = (netcdf_variables(ds) for ds in datasets)
+            lines += [f"{name}: only in file 1" for name in sorted(vars1.keys() - vars2.keys())]
+            lines += [f"{name}: only in file 2" for name in sorted(vars2.keys() - vars1.keys())]
+            for name in sorted(vars1.keys() & vars2.keys()):
+                line = compare_variable(name, vars1[name], vars2[name], numpy)
+                if line:
+                    lines.append(line)
+            n_variables = len(vars1.keys() | vars2.keys())
+    except (OSError, RuntimeError) as error:  # what netCDF4 raises for an unreadable file
+        return "unavailable", f"could not read the NetCDF data: {error}"
+    finally:
+        with NETCDF_LOCK:
+            for ds in datasets:
+                ds.close()
+
+    if not lines:
+        return "identical", ""
+    return "differ", "\n".join([f"{len(lines)} of {n_variables} variables differ:"] + lines)
+
+
+class Grib2Unavailable(Exception):
+    """The GRIB2 comparison could not be done; the message says why."""
+
+
+def wgrib2_executable():
+    return os.environ.get("WGRIB2") or "wgrib2"
+
+
+def is_grib2(path):
+    """True if the file starts like a GRIB edition 2 message: "GRIB", then the edition number 2 in byte 8."""
+    with open(path, "rb") as f:
+        start = f.read(8)
+    return len(start) == 8 and start[:4] == b"GRIB" and start[7] == 2
+
+
+def grib2_inventory(path):
+    """Return the descriptor of each record in a GRIB2 file, from `wgrib2 -s`.
+
+    A descriptor is the inventory line without the record number and the byte offset
+    (which depend on the sizes of the records before it), e.g.
+    "d=2021122018:TMP:2 m above ground:anl:".
+    """
+    try:
+        result = subprocess.run([wgrib2_executable(), path, "-s"], capture_output=True, text=True, errors="replace")
+    except FileNotFoundError:
+        raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
+    if result.returncode != 0:
+        errors = [line.strip() for line in result.stderr.splitlines() if "ERROR" in line]
+        raise Grib2Unavailable(f"wgrib2 failed on {path}: {errors[0] if errors else result.stderr.strip()[:200]}")
+    descriptors = [fields[2] for fields in (line.split(":", 2) for line in result.stdout.splitlines()) if len(fields) == 3]
+    if not descriptors:
+        raise Grib2Unavailable(f"wgrib2 found no records in {path}")
+    return descriptors
+
+
+class Grib2Values:
+    """The decoded values of a GRIB2 file's records, read in order from one wgrib2 process.
+
+    wgrib2 writes each record as big-endian 32-bit floats between two 4-byte length markers
+    (`-ieee`). Only one record is held in memory at a time, so files of any size can be
+    compared. Points that are undefined are written as 9.999e20.
+    """
+
+    def __init__(self, path, numpy):
+        self.path = path
+        self.numpy = numpy
+        self.count = 0  # records read so far
+        try:
+            self.process = subprocess.Popen([wgrib2_executable(), path, "-inv", "/dev/null", "-ieee", "/dev/stdout"],
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.process.stdout.close()
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+
+    def read(self, index):
+        """Return the values of record `index` (0-based), skipping the records before it.
+
+        Records can only be read in order, so `index` must not be below one already read.
+        """
+        assert index >= self.count
+        while True:
+            values = self.read_next()
+            self.count += 1
+            if self.count - 1 == index:
+                return values
+
+    def read_next(self):
+        stream = self.process.stdout
+        head = stream.read(4)
+        size = struct.unpack(">I", head)[0] if len(head) == 4 else None
+        data = stream.read(size) if size is not None else b""
+        tail = stream.read(4) if size is not None else b""
+        if size is None or len(data) != size or len(tail) != 4:
+            raise Grib2Unavailable(f"wgrib2 stopped early while decoding {self.path} (record {self.count + 1})")
+        return self.numpy.frombuffer(data, dtype=">f4")
+
+
+def compare_record(label, a, b, np):
+    """Compare the values of one GRIB2 record in two files. None if equal, else a one-line description.
+
+    Values are compared exactly (the decoded 32-bit floats). Points that are undefined in both
+    files are equal; points undefined in only one are counted separately, not as a difference
+    in value.
+    """
+    if a.size != b.size:
+        return f"{label}: number of points differs, {a.size} vs {b.size}"
+    undefined_a = a > GRIB2_UNDEFINED_LIMIT
+    undefined_b = b > GRIB2_UNDEFINED_LIMIT
+    unequal = ~((a == b) | (undefined_a & undefined_b) | (np.isnan(a) & np.isnan(b)))
+    n_differ = int(unequal.sum())
+    if not n_differ:
+        return None
+    defined_in_one = unequal & (undefined_a != undefined_b)
+    both = unequal & ~defined_in_one
+    with np.errstate(invalid="ignore"):
+        difference = np.abs(a[both].astype(np.float64) - b[both].astype(np.float64))
+    not_a_number = np.isnan(difference)  # one side NaN, or opposite infinities
+    text = f"{label}: {n_differ} of {a.size} values differ"
+    if not not_a_number.all():
+        text += f", max abs difference {float(difference[~not_a_number].max()):.6g}"
+    if defined_in_one.any():
+        text += f", {int(defined_in_one.sum())} defined in only one file"
+    if not_a_number.any():
+        text += f", {int(not_a_number.sum())} NaN/Inf mismatches"
+    return text
+
+
+def compare_grib2(path1, path2):
+    """Compare the values of every record in two GRIB2 files, using wgrib2.
+
+    Records are matched by their descriptor (date, variable, level, forecast time, ...), not
+    by position, so a record that is added or removed does not hide differences in the others.
+    Returns (status, text) like the other detail comparisons: "differ" with one line per
+    difference, "identical" if all matched records have equal values and every record has a match
+    (the files then differ only in how they are packed), or "unavailable".
+    """
+    try:
+        import numpy
+    except ImportError:
+        return "unavailable", "numpy was not found (needed to compare GRIB2 values)"
+
+    try:
+        keys1, keys2 = grib2_inventory(path1), grib2_inventory(path2)
+        matcher = difflib.SequenceMatcher(None, keys1, keys2, autojunk=False)
+        pairs = [(a + k, b + k) for a, b, size in matcher.get_matching_blocks() for k in range(size)]
+        matched1 = {i for i, _ in pairs}
+        matched2 = {j for _, j in pairs}
+
+        def label(i, j, key):
+            return f"#{i + 1}" + ("" if i == j else f"/{j + 1}") + f" {key.strip(':')}"
+
+        lines = [f"#{i + 1} {key.strip(':')}: only in file 1, or in another position" for i, key in enumerate(keys1)
+                 if i not in matched1]
+        lines += [f"#{j + 1} {key.strip(':')}: only in file 2, or in another position" for j, key in enumerate(keys2)
+                  if j not in matched2]
+        with Grib2Values(path1, numpy) as values1, Grib2Values(path2, numpy) as values2:
+            for i, j in pairs:
+                line = compare_record(label(i, j, keys1[i]), values1.read(i), values2.read(j), numpy)
+                if line:
+                    lines.append(line)
+        n_records = len(pairs) + (len(keys1) - len(pairs)) + (len(keys2) - len(pairs))
+    except Grib2Unavailable as error:
+        return "unavailable", str(error)
+
+    if not lines:
+        return "identical", ""
+    return "differ", "\n".join([f"{len(lines)} of {n_records} records differ:"] + lines)
 
 
 def is_text(path):
@@ -246,6 +554,8 @@ class CycleResult:
     reasons: dict = field(default_factory=dict)     # file -> "size" or "checksum"
     unreadable: list = field(default_factory=list)  # (file, error) for shared files
     details: dict = field(default_factory=dict)     # file -> (status, text): NetCDF headers or text diff
+    data_details: dict = field(default_factory=dict)  # file -> (status, text): NetCDF variable values
+    grib2: set = field(default_factory=set)         # files in `details` whose detail is a GRIB2 comparison
 
     def identical(self):
         return not (self.only_in_1 or self.only_in_2 or self.mismatched or self.unreadable)
@@ -259,6 +569,10 @@ def add_result(cycle_result, file_result):
         cycle_result.reasons[file_result.rel_path] = file_result.reason
         if file_result.detail:
             cycle_result.details[file_result.rel_path] = file_result.detail
+        if file_result.data_detail:
+            cycle_result.data_details[file_result.rel_path] = file_result.data_detail
+        if file_result.grib2:
+            cycle_result.grib2.add(file_result.rel_path)
     elif file_result.outcome == "unreadable":
         cycle_result.unreadable.append((file_result.rel_path, file_result.error))
 
@@ -280,6 +594,14 @@ RED, GREEN, CYAN, BOLD = "31", "32", "36", "1"  # ANSI color codes
 HEADER_LABELS = {"differ": "headers DIFFER",
                  "identical": "headers identical",
                  "unavailable": "headers not compared"}
+
+GRIB2_LABELS = {"differ": "records DIFFER",
+                "identical": "records identical",
+                "unavailable": "records not compared"}
+
+DATA_LABELS = {"differ": "data DIFFER",
+               "identical": "data identical",
+               "unavailable": "data not compared"}
 
 
 def status(message):
@@ -332,13 +654,15 @@ class Report:
         self.log.close()
 
 
-def write_overview(report, tree1, tree2, cycle_filter, results):
+def write_overview(report, tree1, tree2, cycle_filter, results, netcdf_data=True, grib2_data=True):
     report.banner("COMROOT COMPARISON")
     report.line(f"Tree 1:  {tree1}")
     report.line(f"Tree 2:  {tree2}")
     report.line(f"Cycles:  {cycle_filter or 'all'}")
-    report.line("Ignored: top-level " + ", ".join(d + "/" for d in IGNORED_TOP_LEVEL_DIRS)
-                + "; files ending in " + ", ".join(IGNORED_EXTENSIONS))
+    ignored_dirs = ", ".join(d + "/" for d in IGNORED_TOP_LEVEL_DIRS)
+    report.line(f"Ignored: top-level {ignored_dirs}; files ending in {', '.join(IGNORED_EXTENSIONS)}")
+    report.line("NetCDF variable values: " + ("compared" if netcdf_data else "not compared (--skip-netcdf-data)"))
+    report.line("GRIB2 record values: " + ("compared" if grib2_data else "not compared (--skip-grib2-data)"))
     report.line()
     report.line(f"  {'Cycle':<10}  {'Only in 1':>9}  {'Only in 2':>9}  "
                 f"{'Content differs':>16}  {'Unreadable':>10}")
@@ -373,6 +697,10 @@ def write_cycle_summary(report, cycle, r):
             notes = [f"{r.reasons[f]} differs"]
             if is_netcdf(f):
                 notes.append(HEADER_LABELS[r.details[f][0]])
+                if f in r.data_details:
+                    notes.append(DATA_LABELS[r.data_details[f][0]])
+            elif f in r.grib2:
+                notes.append(GRIB2_LABELS[r.details[f][0]])
             report.line(f"    {f}  [{', '.join(notes)}]")
     if r.unreadable:
         report.line(f"  Unreadable ({len(r.unreadable)}):")
@@ -383,12 +711,15 @@ def write_cycle_summary(report, cycle, r):
 def write_cycle_diffs(report, r):
     """Counts of differing and diffable files, then the diffs, grouped by extension."""
     n_netcdf = sum(1 for f in r.details if is_netcdf(f))
-    n_text = len(r.details) - n_netcdf
+    n_text = len(r.details) - n_netcdf - len(r.grib2)
     report.banner("DIFFS")
     report.line(f"  Total different files: {len(r.mismatched)}")
     report.line(f"  Diffable files: {len(r.details)}")
     report.line(f"    NetCDF ({', '.join(NETCDF_EXTENSIONS)}), ncdump -h header diff: {n_netcdf}")
+    report.line(f"    GRIB2, wgrib2 comparison of the records' values: {len(r.grib2)}")
     report.line(f"    text files, content diff: {n_text}")
+    if r.data_details:
+        report.line(f"  NetCDF files with a variable value comparison: {len(r.data_details)}")
     report.line(f"  Not diffable (other binary): {len(r.mismatched) - len(r.details)}")
     if not r.details:
         return
@@ -398,14 +729,18 @@ def write_cycle_diffs(report, r):
         report.line(f"  {ext} ({len(group)})", BOLD)
         for f in group:
             num += 1
-            what = "ncdump -h diff" if is_netcdf(f) else "text diff"
+            what = "ncdump -h diff" if is_netcdf(f) else "GRIB2 record values" if f in r.grib2 else "text diff"
             report.line()
             report.line(f"  [{num}/{len(r.details)}] {f}  ({what})", BOLD)
             detail_status, text = r.details[f]
-            if detail_status == "differ":
+            if f in r.grib2:
+                write_grib2_detail(report, detail_status, text)
+            elif detail_status == "differ":
                 report.diff(text, indent=6)
             elif detail_status == "identical":
-                if is_netcdf(f):
+                if is_netcdf(f) and f in r.data_details:
+                    report.line("      headers are identical (dimensions, variables and attributes match)")
+                elif is_netcdf(f):
                     report.line("      headers are identical (dimensions, variables and attributes "
                                 "match); the files differ elsewhere, e.g. in the data values")
                 else:
@@ -413,6 +748,34 @@ def write_cycle_diffs(report, r):
                                 "newline differ)")
             else:
                 report.line(f"      {text}")
+            if f in r.data_details:
+                write_data_detail(report, *r.data_details[f])
+
+
+def write_grib2_detail(report, grib2_status, text):
+    """The result of the GRIB2 record value comparison."""
+    report.line(f"      record values: {GRIB2_LABELS[grib2_status]}")
+    if grib2_status == "differ":
+        for line in text.splitlines():
+            report.line(f"        {line}")
+    elif grib2_status == "identical":
+        report.line("        every record's values are equal and every record has a match; the files differ "
+                    "only in how they are packed or in metadata the inventory does not show")
+    else:
+        report.line(f"        {text}")
+
+
+def write_data_detail(report, data_status, text):
+    """The result of the NetCDF variable value comparison, under a file's header diff."""
+    report.line(f"      variable values: {DATA_LABELS[data_status]}")
+    if data_status == "differ":
+        for line in text.splitlines():
+            report.line(f"        {line}")
+    elif data_status == "identical":
+        report.line("        every variable's values are equal; the files differ only in how they are "
+                    "stored (e.g. compression, chunking, or the sign of a zero)")
+    else:
+        report.line(f"        {text}")
 
 
 def group_by_extension(files):
@@ -441,6 +804,10 @@ def main():
                         help="only compare this cycle (default: all cycles)")
     parser.add_argument("-j", "--jobs", type=int, default=default_jobs(),
                         help="number of files to compare in parallel (default: %(default)s)")
+    parser.add_argument("--skip-netcdf-data", action="store_true",
+                        help="for differing NetCDF files, diff only the headers; do not compare the variables' values")
+    parser.add_argument("--skip-grib2-data", action="store_true",
+                        help="for differing GRIB2 files, do not compare the records' values with wgrib2")
     args = parser.parse_args()
 
     for tree in (args.tree1, args.tree2):
@@ -473,7 +840,8 @@ def main():
     shared = sorted(files1 & files2)
     status(f"Comparing {len(shared)} shared files using {args.jobs} jobs...")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(compare_file, f, args.tree1, args.tree2) for f in shared]
+        futures = [pool.submit(compare_file, f, args.tree1, args.tree2,
+                               not args.skip_netcdf_data, not args.skip_grib2_data) for f in shared]
         for num, future in enumerate(as_completed(futures), start=1):
             file_result = future.result()  # re-raises any unexpected error from the worker
             add_result(results[cycle_of(file_result.rel_path)], file_result)
@@ -487,14 +855,14 @@ def main():
     # ---- Write the report (to stdout and the log) ----
     identical = all(r.identical() for r in results.values())
     report = Report(os.path.join(log_dir, "summary.log"), echo=True)
-    write_overview(report, args.tree1, args.tree2, args.cycle, results)
+    write_overview(report, args.tree1, args.tree2, args.cycle, results,
+                   not args.skip_netcdf_data, not args.skip_grib2_data)
     for cycle in ordered_cycles(results):
         write_cycle_summary(report, cycle, results[cycle])
     report.line()
     report.line("RESULT: trees are bit-for-bit IDENTICAL" if identical
                 else "RESULT: trees DIFFER", BOLD)
     report.close()
-
 
     # One .diff file per cycle: that cycle's summary, then its diffs (file only, not stdout)
     for cycle in ordered_cycles(results):
