@@ -25,7 +25,7 @@ jobs:
       id: install-apt
       run: |
         sudo apt-get update
-        sudo apt-get install -y perl libxml-libxml-perl libxml-libxslt-perl libdatetime-perl
+        sudo apt-get install -y perl libxml-libxml-perl libxml-libxslt-perl libdatetime-perl netcdf-bin
 
     - name: Install python dependencies
       id: install-pydeps
@@ -33,7 +33,7 @@ jobs:
         python -m pip install --upgrade pip
         sed -i '/^wxflow[>=<].*/d' global-workflow/dev/workflow/requirements.txt
         python -m pip install -r global-workflow/dev/workflow/requirements.txt
-        pip install pytest pytest-cov pytest-mock wget
+        pip install pytest pytest-cov pytest-mock wget netCDF4
 
     - name: Cache Rocoto
       id: cache-rocoto
