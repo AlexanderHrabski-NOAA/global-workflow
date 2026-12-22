@@ -40,12 +40,14 @@ Output:
     The logs are the same no matter how many jobs are used.
 
 Usage:
-    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+    compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] [--wgrib2-threads N] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
 
 Requires Python 3.11+ (hashlib.file_digest). The NetCDF header diff needs `ncdump` on the PATH and
 the NetCDF value comparison needs the netCDF4 Python module; the GRIB2 comparison needs wgrib2
 ($WGRIB2 if set, else wgrib2 on the PATH) and numpy. Without them those comparisons are reported
-as "not compared" and everything else still works.
+as "not compared" and everything else still works. Each wgrib2 process is limited to one thread
+(--wgrib2-threads): the files are already compared in parallel (-j), and wgrib2's default of one thread
+per CPU, times many processes at once, overloads the machine.
 Exit status: 0 if the trees are identical, 1 otherwise.
 """
 
@@ -120,14 +122,15 @@ class FileResult:
     error: str = ""     # for "unreadable"
 
 
-def compare_file(rel_path, tree1, tree2, netcdf_data=True, grib2_data=True):
+def compare_file(rel_path, tree1, tree2, netcdf_data=True, grib2_data=True, grib2_threads=1):
     """Compare one file present in both trees. Runs in a worker thread.
 
     1. If the file sizes differ, the files differ (no checksum needed).
     2. Otherwise the files are "identical" only if their SHA-256 checksums are equal.
     If the files differ, NetCDF files get a header diff and (if netcdf_data is true) a
     comparison of their variables' values, GRIB2 files get (if grib2_data is true) a
-    comparison of their records' values, and text files get a text diff.
+    comparison of their records' values (with each wgrib2 process limited to grib2_threads
+    threads), and text files get a text diff.
     An OSError (broken symlink, permission denied, ...) makes the file "unreadable",
     which counts as a difference. Any other exception is deliberately NOT caught:
     it stops the whole run, because a validation tool must never skip a file silently.
@@ -153,7 +156,7 @@ def compare_file(rel_path, tree1, tree2, netcdf_data=True, grib2_data=True):
             data_detail = compare_data(path1, path2)
     elif is_grib2(path1) and is_grib2(path2):
         if grib2_data:
-            detail = compare_grib2(path1, path2)
+            detail = compare_grib2(path1, path2, grib2_threads)
             grib2 = True
     elif is_text(path1) and is_text(path2):
         detail = compare_text(path1, path2)
@@ -326,7 +329,7 @@ def is_grib2(path):
     return len(start) == 8 and start[:4] == b"GRIB" and start[7] == 2
 
 
-def grib2_inventory(path):
+def grib2_inventory(path, threads=1):
     """Return the descriptor of each record in a GRIB2 file, from `wgrib2 -s`.
 
     A descriptor is the inventory line without the record number and the byte offset
@@ -334,7 +337,7 @@ def grib2_inventory(path):
     "d=2021122018:TMP:2 m above ground:anl:".
     """
     try:
-        result = subprocess.run([wgrib2_executable(), path, "-s"], capture_output=True, text=True, errors="replace")
+        result = subprocess.run([wgrib2_executable(), path, "-ncpu", str(threads), "-s"], capture_output=True, text=True, errors="replace")
     except FileNotFoundError:
         raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
     if result.returncode != 0:
@@ -354,12 +357,13 @@ class Grib2Values:
     compared. Points that are undefined are written as 9.999e20.
     """
 
-    def __init__(self, path, numpy):
+    def __init__(self, path, numpy, threads=1):
         self.path = path
         self.numpy = numpy
         self.count = 0  # records read so far
         try:
-            self.process = subprocess.Popen([wgrib2_executable(), path, "-inv", "/dev/null", "-ieee", "/dev/stdout"],
+            self.process = subprocess.Popen([wgrib2_executable(), path, "-ncpu", str(threads), "-inv", "/dev/null",
+                                             "-ieee", "/dev/stdout"],
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
             raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
@@ -426,7 +430,7 @@ def compare_record(label, a, b, np):
     return text
 
 
-def compare_grib2(path1, path2):
+def compare_grib2(path1, path2, threads=1):
     """Compare the values of every record in two GRIB2 files, using wgrib2.
 
     Records are matched by their descriptor (date, variable, level, forecast time, ...), not
@@ -434,6 +438,7 @@ def compare_grib2(path1, path2):
     Returns (status, text) like the other detail comparisons: "differ" with one line per
     difference, "identical" if all matched records have equal values and every record has a match
     (the files then differ only in how they are packed), or "unavailable".
+    Each wgrib2 process uses `threads` OpenMP threads (-ncpu); without it wgrib2 uses every CPU.
     """
     try:
         import numpy
@@ -441,7 +446,7 @@ def compare_grib2(path1, path2):
         return "unavailable", "numpy was not found (needed to compare GRIB2 values)"
 
     try:
-        keys1, keys2 = grib2_inventory(path1), grib2_inventory(path2)
+        keys1, keys2 = grib2_inventory(path1, threads), grib2_inventory(path2, threads)
         matcher = difflib.SequenceMatcher(None, keys1, keys2, autojunk=False)
         pairs = [(a + k, b + k) for a, b, size in matcher.get_matching_blocks() for k in range(size)]
         matched1 = {i for i, _ in pairs}
@@ -454,7 +459,7 @@ def compare_grib2(path1, path2):
                  if i not in matched1]
         lines += [f"#{j + 1} {key.strip(':')}: only in file 2, or in another position" for j, key in enumerate(keys2)
                   if j not in matched2]
-        with Grib2Values(path1, numpy) as values1, Grib2Values(path2, numpy) as values2:
+        with Grib2Values(path1, numpy, threads) as values1, Grib2Values(path2, numpy, threads) as values2:
             for i, j in pairs:
                 line = compare_record(label(i, j, keys1[i]), values1.read(i), values2.read(j), numpy)
                 if line:
@@ -654,7 +659,7 @@ class Report:
         self.log.close()
 
 
-def write_overview(report, tree1, tree2, cycle_filter, results, netcdf_data=True, grib2_data=True):
+def write_overview(report, tree1, tree2, cycle_filter, results, netcdf_data=True, grib2_data=True, grib2_threads=1):
     report.banner("COMROOT COMPARISON")
     report.line(f"Tree 1:  {tree1}")
     report.line(f"Tree 2:  {tree2}")
@@ -662,7 +667,8 @@ def write_overview(report, tree1, tree2, cycle_filter, results, netcdf_data=True
     ignored_dirs = ", ".join(d + "/" for d in IGNORED_TOP_LEVEL_DIRS)
     report.line(f"Ignored: top-level {ignored_dirs}; files ending in {', '.join(IGNORED_EXTENSIONS)}")
     report.line("NetCDF variable values: " + ("compared" if netcdf_data else "not compared (--skip-netcdf-data)"))
-    report.line("GRIB2 record values: " + ("compared" if grib2_data else "not compared (--skip-grib2-data)"))
+    report.line("GRIB2 record values: " + (f"compared (wgrib2 threads per process: {grib2_threads})" if grib2_data
+                                           else "not compared (--skip-grib2-data)"))
     report.line()
     report.line(f"  {'Cycle':<10}  {'Only in 1':>9}  {'Only in 2':>9}  "
                 f"{'Content differs':>16}  {'Unreadable':>10}")
@@ -808,6 +814,9 @@ def main():
                         help="for differing NetCDF files, diff only the headers; do not compare the variables' values")
     parser.add_argument("--skip-grib2-data", action="store_true",
                         help="for differing GRIB2 files, do not compare the records' values with wgrib2")
+    parser.add_argument("--wgrib2-threads", type=int, default=1, metavar="N",
+                        help="threads for each wgrib2 process (default: %(default)s). Files are already compared in "
+                             "parallel (-j), so more threads mostly waste CPU time")
     args = parser.parse_args()
 
     for tree in (args.tree1, args.tree2):
@@ -817,6 +826,8 @@ def main():
         sys.exit(f"ERROR: cycle must be YYYYMMDDHH, got: {args.cycle}")
     if args.jobs < 1:
         sys.exit(f"ERROR: --jobs must be at least 1, got: {args.jobs}")
+    if args.wgrib2_threads < 1:
+        sys.exit(f"ERROR: --wgrib2-threads must be at least 1, got: {args.wgrib2_threads}")
 
     pslot1 = os.path.basename(os.path.normpath(args.tree1))
     pslot2 = os.path.basename(os.path.normpath(args.tree2))
@@ -841,7 +852,8 @@ def main():
     status(f"Comparing {len(shared)} shared files using {args.jobs} jobs...")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(compare_file, f, args.tree1, args.tree2,
-                               not args.skip_netcdf_data, not args.skip_grib2_data) for f in shared]
+                               not args.skip_netcdf_data, not args.skip_grib2_data, args.wgrib2_threads)
+                   for f in shared]
         for num, future in enumerate(as_completed(futures), start=1):
             file_result = future.result()  # re-raises any unexpected error from the worker
             add_result(results[cycle_of(file_result.rel_path)], file_result)
@@ -856,7 +868,7 @@ def main():
     identical = all(r.identical() for r in results.values())
     report = Report(os.path.join(log_dir, "summary.log"), echo=True)
     write_overview(report, args.tree1, args.tree2, args.cycle, results,
-                   not args.skip_netcdf_data, not args.skip_grib2_data)
+                   not args.skip_netcdf_data, not args.skip_grib2_data, args.wgrib2_threads)
     for cycle in ordered_cycles(results):
         write_cycle_summary(report, cycle, results[cycle])
     report.line()
