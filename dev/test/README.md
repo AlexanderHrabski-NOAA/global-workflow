@@ -17,7 +17,8 @@ These tools are still a work-in-progress. Use at your own risk. There is no guar
 ```
 Reports files present in only one tree and files whose content differs, with `ncdump -h` header diffs and
 per-variable value differences for NetCDF, per-record value differences for GRIB2 (via `wgrib2`), and text diffs for
-text files (`--skip-netcdf-data` and `--skip-grib2-data` skip the value comparisons). Logs are written to `<global-workflow root>/logs/comroot-compare/`. The exit status is 0 if the
+text files (`--skip-netcdf-data` and `--skip-grib2-data` skip the value comparisons; `--wgrib2-threads N` sets the threads
+per `wgrib2` process, default 1). Logs are written to `<global-workflow root>/logs/comroot-compare/`. The exit status is 0 if the
 trees are identical and 1 otherwise. Requires Python 3.11+.
 
 ### To compare a single pair of files

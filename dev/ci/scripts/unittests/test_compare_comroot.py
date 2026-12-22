@@ -91,9 +91,19 @@ def log_dir(gw_root):
 
 @pytest.fixture
 def run_main(monkeypatch, gw_root):
-    """Run main() with the given command-line arguments and return its exit status."""
+    """Run main() with the given command-line arguments and return its exit status.
+
+    The worker processes are normally started with "spawn", which makes each one import the main
+    program (here pytest, about half a second) again. To keep the tests quick they are forked with
+    2 workers instead, unless the test passes -j: those tests use the real start method.
+    """
     def run(*args):
-        monkeypatch.setattr(sys, "argv", ["compare_comroot.py", *map(str, args)])
+        args = [str(a) for a in args]
+        quick = "-j" not in args and "--jobs" not in args
+        if quick:
+            args = ["-j", "2", *args]
+        monkeypatch.setattr(compare_comroot, "MULTIPROCESSING_START_METHOD", "fork" if quick else "spawn")
+        monkeypatch.setattr(sys, "argv", ["compare_comroot.py", *args])
         return compare_comroot.main()
     return run
 
@@ -849,3 +859,82 @@ def test_compare_record_nan_and_undefined_points():
     assert compare_comroot.compare_record("r", values, other, np) == "r: 1 of 4 values differ, max abs difference 0.5"
     other = np.array([1, np.nan, 3, 4], dtype=">f4")
     assert compare_comroot.compare_record("r", values, other, np) == "r: 1 of 4 values differ, 1 defined in only one file"
+
+
+@pytest.fixture
+def fake_wgrib2(tmp_path, monkeypatch):
+    """A stand-in for wgrib2 that logs its arguments and reports one record of two values.
+
+    Lets the tests check how wgrib2 is called without needing wgrib2 itself. Returns a function that
+    gives the arguments (after the file name) of every call so far, one string per call.
+    """
+    log = tmp_path / "wgrib2_calls.log"
+    script = tmp_path / "fake_wgrib2"
+    script.write_text(f"#!{sys.executable}\n"
+                      "import struct, sys\n"
+                      f"open({str(log)!r}, 'a').write(' '.join(sys.argv[2:]) + '\\n')\n"
+                      "if '-s' in sys.argv:\n"
+                      "    print('1:0:d=2021122018:TMP:2 m above ground:anl:')\n"
+                      "else:\n"
+                      "    sys.stdout.buffer.write(struct.pack('>I', 8) + struct.pack('>2f', 1, 2) + struct.pack('>I', 8))\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("WGRIB2", str(script))
+    return lambda: log.read_text().splitlines() if log.exists() else []
+
+
+def test_grib2_every_wgrib2_call_is_limited_to_the_requested_threads(trees, fake_wgrib2):
+    write(trees[0], "g.grb2", temperature())
+    write(trees[1], "g.grb2", temperature())
+    paths = (str(trees[0] / "g.grb2"), str(trees[1] / "g.grb2"))
+    assert compare_comroot.compare_grib2(*paths, 3) == ("identical", "")
+    calls = fake_wgrib2()
+    assert len(calls) == 4  # an inventory and a decoding call for each file
+    assert all("-ncpu 3 " in call for call in calls)
+
+
+def test_grib2_defaults_to_one_thread_per_wgrib2_process(trees, fake_wgrib2):
+    write(trees[0], "g.grb2", temperature())
+    assert compare_comroot.compare_grib2(str(trees[0] / "g.grb2"), str(trees[0] / "g.grb2")) == ("identical", "")
+    assert fake_wgrib2() and all("-ncpu 1 " in call for call in fake_wgrib2())
+
+
+def test_main_wgrib2_threads_option(trees, run_main, log_dir, fake_wgrib2):
+    write(trees[0], f"{CYCLE_DIR}/atm.grb2", temperature())
+    write(trees[1], f"{CYCLE_DIR}/atm.grb2", temperature(nbits=32))  # different bytes, so the detail step runs
+
+    assert run_main(*trees) == 1
+    assert "GRIB2 record values: compared (wgrib2 threads per process: 1)" in read_logs(log_dir)["summary.log"]
+    assert fake_wgrib2() and all("-ncpu 1 " in call for call in fake_wgrib2())
+
+    n_calls = len(fake_wgrib2())
+    assert run_main("--wgrib2-threads", 2, *trees) == 1
+    assert "wgrib2 threads per process: 2" in read_logs(log_dir)["summary.log"]
+    new_calls = fake_wgrib2()[n_calls:]
+    assert new_calls and all("-ncpu 2 " in call for call in new_calls)
+
+
+@pytest.mark.parametrize("threads", ["0", "-1"])
+def test_main_rejects_bad_wgrib2_threads(trees, run_main, threads):
+    with pytest.raises(SystemExit, match="--wgrib2-threads must be at least 1"):
+        run_main("--wgrib2-threads", threads, *trees)
+
+
+def test_main_unexpected_error_in_a_worker_stops_the_run(trees, run_main, log_dir, monkeypatch):
+    """The patch reaches the workers because the tests fork them (see run_main)."""
+    def boom(path):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(compare_comroot, "checksum", boom)
+    for tree in trees:
+        write(tree, f"{CYCLE_DIR}/a.dat", "same")
+    with pytest.raises(RuntimeError, match="boom"):
+        run_main(*trees)
+    assert not (log_dir / "summary.log").exists()  # no report is written for a run that did not finish
+
+
+def test_grib2_wgrib2_that_cannot_be_run_is_unavailable_not_an_error(trees, monkeypatch):
+    not_executable = write(trees[0], "wgrib2", "#!/bin/sh\n")  # exists, but is not executable
+    monkeypatch.setenv("WGRIB2", str(not_executable))
+    write(trees[0], "g.grb2", temperature())
+    status, text = compare_comroot.compare_grib2(str(trees[0] / "g.grb2"), str(trees[0] / "g.grb2"))
+    assert status == "unavailable"
+    assert "could not run wgrib2" in text

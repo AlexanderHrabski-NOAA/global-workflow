@@ -56,7 +56,7 @@ Usage
 
 .. code-block:: console
 
-   $HOMEglobal/dev/test/compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
+   $HOMEglobal/dev/test/compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] [--wgrib2-threads N] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
 
 .. list-table::
    :header-rows: 1
@@ -69,11 +69,13 @@ Usage
    * - ``-c``, ``--cycle YYYYMMDDHH``
      - Compare only the files of this cycle (those under ``<run>.YYYYMMDD/HH/``). Default: all cycles.
    * - ``-j``, ``--jobs N``
-     - Number of files to compare in parallel. Default: the number of CPUs available to the job, up to 8. The logs are identical regardless of ``N``.
+     - Number of files to compare in parallel, each in its own worker process. Default: the number of CPUs available to the job, up to 8. The logs are identical regardless of ``N``. Workers are processes rather than threads because the netCDF library is not thread-safe; each starts fresh, which adds about half a second to every run.
    * - ``--skip-netcdf-data``
      - For differing NetCDF files, diff only the headers and do not compare the variables' values. Use it to save time when you only need to know *which* files differ.
    * - ``--skip-grib2-data``
      - For differing GRIB2 files, do not compare the records' values with ``wgrib2``. The files are still reported as differing.
+   * - ``--wgrib2-threads N``
+     - Number of OpenMP threads for each ``wgrib2`` process. Default: 1, whatever ``OMP_NUM_THREADS`` says. Files are already compared in parallel with ``-j``, and ``wgrib2``'s own default of one thread per CPU, multiplied by many processes at once, overloads the machine. In a test with 16 file pairs and ``-j 8`` on a 64-CPU node, one thread per process was about 4 times faster and used about 40 times less CPU time than the ``wgrib2`` default. Raise it only when comparing a few very large files with a small ``-j``.
 
 The exit status is ``0`` if the trees are identical and ``1`` if they differ, so the script can be used in other scripts and CI jobs. Invalid arguments (a missing directory, a malformed cycle, ``--jobs`` below 1) stop the script with an error message.
 

@@ -25,7 +25,7 @@ How:
            any text file        diff of the contents (text = valid UTF-8, no NUL bytes;
                                 judged by content, not by extension)
        Other binary files are listed but not examined further.
-    Steps 2 and 3 run in parallel, one task per file, on -j/--jobs threads.
+    Steps 2 and 3 run in parallel, one task per file, in -j/--jobs worker processes.
 
 Output:
     Progress messages go to stdout only.
@@ -56,13 +56,13 @@ import codecs
 import difflib
 import hashlib
 import math
+import multiprocessing
 import os
 import struct
 import subprocess
 import sys
-import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 NETCDF_EXTENSIONS = (".nc", ".nc4")
@@ -77,11 +77,12 @@ MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 # NetCDF variables are read and compared in pieces of about this many bytes per file
 NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
 
+# How the worker processes are started: "spawn" gives each a clean start, sharing no library state
+# (the unit tests use "fork", which is much faster when the main program is pytest)
+MULTIPROCESSING_START_METHOD = "spawn"
+
 # wgrib2 writes this value (9.999e20) for points that are undefined (masked by a bitmap)
 GRIB2_UNDEFINED_LIMIT = 9.9e20
-
-# The netCDF-C library is not thread-safe, so only one thread at a time may use it
-NETCDF_LOCK = threading.Lock()
 
 # Label for files that are not inside any <run>.YYYYMMDD/HH/ directory
 NO_CYCLE = "no cycle"
@@ -123,7 +124,7 @@ class FileResult:
 
 
 def compare_file(rel_path, tree1, tree2, netcdf_data=True, grib2_data=True, grib2_threads=1):
-    """Compare one file present in both trees. Runs in a worker thread.
+    """Compare one file present in both trees. Runs in a worker process.
 
     1. If the file sizes differ, the files differ (no checksum needed).
     2. Otherwise the files are "identical" only if their SHA-256 checksums are equal.
@@ -290,24 +291,22 @@ def compare_data(path1, path2):
     lines = []
     datasets = []
     try:
-        with NETCDF_LOCK:
-            for path in (path1, path2):
-                datasets.append(netCDF4.Dataset(path, "r"))
-                datasets[-1].set_auto_maskandscale(False)  # compare the stored values
-            vars1, vars2 = (netcdf_variables(ds) for ds in datasets)
-            lines += [f"{name}: only in file 1" for name in sorted(vars1.keys() - vars2.keys())]
-            lines += [f"{name}: only in file 2" for name in sorted(vars2.keys() - vars1.keys())]
-            for name in sorted(vars1.keys() & vars2.keys()):
-                line = compare_variable(name, vars1[name], vars2[name], numpy)
-                if line:
-                    lines.append(line)
-            n_variables = len(vars1.keys() | vars2.keys())
+        for path in (path1, path2):
+            datasets.append(netCDF4.Dataset(path, "r"))
+            datasets[-1].set_auto_maskandscale(False)  # compare the stored values
+        vars1, vars2 = (netcdf_variables(ds) for ds in datasets)
+        lines += [f"{name}: only in file 1" for name in sorted(vars1.keys() - vars2.keys())]
+        lines += [f"{name}: only in file 2" for name in sorted(vars2.keys() - vars1.keys())]
+        for name in sorted(vars1.keys() & vars2.keys()):
+            line = compare_variable(name, vars1[name], vars2[name], numpy)
+            if line:
+                lines.append(line)
+        n_variables = len(vars1.keys() | vars2.keys())
     except (OSError, RuntimeError) as error:  # what netCDF4 raises for an unreadable file
         return "unavailable", f"could not read the NetCDF data: {error}"
     finally:
-        with NETCDF_LOCK:
-            for ds in datasets:
-                ds.close()
+        for ds in datasets:
+            ds.close()
 
     if not lines:
         return "identical", ""
@@ -340,6 +339,8 @@ def grib2_inventory(path, threads=1):
         result = subprocess.run([wgrib2_executable(), path, "-ncpu", str(threads), "-s"], capture_output=True, text=True, errors="replace")
     except FileNotFoundError:
         raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
+    except OSError as error:
+        raise Grib2Unavailable(f"could not run wgrib2: {error}")
     if result.returncode != 0:
         errors = [line.strip() for line in result.stderr.splitlines() if "ERROR" in line]
         raise Grib2Unavailable(f"wgrib2 failed on {path}: {errors[0] if errors else result.stderr.strip()[:200]}")
@@ -367,6 +368,8 @@ class Grib2Values:
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
             raise Grib2Unavailable("wgrib2 not found (load the wgrib2 module or set $WGRIB2)")
+        except OSError as error:
+            raise Grib2Unavailable(f"could not run wgrib2: {error}")
 
     def __enter__(self):
         return self
@@ -567,7 +570,7 @@ class CycleResult:
 
 
 def add_result(cycle_result, file_result):
-    """Record one FileResult. Called from the main thread only."""
+    """Record one FileResult. Called from the main process only."""
     cycle_result.n_shared += 1
     if file_result.outcome == "differ":
         cycle_result.mismatched.append(file_result.rel_path)
@@ -847,17 +850,24 @@ def main():
         results[cycle_of(f)].only_in_2.append(f)
 
     # ---- Steps 2 and 3: compare every shared file, in parallel ----
-    # Workers only compute; this thread alone records the results.
+    # Workers only compute; this process alone records the results. They are processes, not threads,
+    # because the netCDF-C library (used for the NetCDF value comparison) is not thread-safe; each one
+    # starts fresh ("spawn") so that it shares no library state with this process or with the others.
     shared = sorted(files1 & files2)
     status(f"Comparing {len(shared)} shared files using {args.jobs} jobs...")
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    with ProcessPoolExecutor(max_workers=args.jobs, mp_context=multiprocessing.get_context(MULTIPROCESSING_START_METHOD)) as pool:
         futures = [pool.submit(compare_file, f, args.tree1, args.tree2,
                                not args.skip_netcdf_data, not args.skip_grib2_data, args.wgrib2_threads)
                    for f in shared]
-        for num, future in enumerate(as_completed(futures), start=1):
-            file_result = future.result()  # re-raises any unexpected error from the worker
-            add_result(results[cycle_of(file_result.rel_path)], file_result)
-            status(f"({num}/{len(shared)}) {file_result.outcome}: {file_result.rel_path}")
+        try:
+            for num, future in enumerate(as_completed(futures), start=1):
+                file_result = future.result()  # re-raises any unexpected error from a worker
+                add_result(results[cycle_of(file_result.rel_path)], file_result)
+                status(f"({num}/{len(shared)}) {file_result.outcome}: {file_result.rel_path}")
+        except BaseException:
+            for future in futures:  # an error stops the run: do not keep comparing the other files
+                future.cancel()
+            raise
 
     # Files finish in any order; sort so the report does not depend on that.
     for r in results.values():
