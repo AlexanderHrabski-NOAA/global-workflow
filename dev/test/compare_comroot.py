@@ -77,6 +77,9 @@ MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 # NetCDF variables are read and compared in pieces of about this many bytes per file
 NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
 
+# The most differing variables or records listed in a value comparison; the rest are counted.
+MAX_DETAIL_LINES = 20
+
 # How the worker processes are started: "spawn" gives each a clean start, sharing no library state
 # (the unit tests use "fork", which is much faster when the main program is pytest)
 MULTIPROCESSING_START_METHOD = "spawn"
@@ -274,6 +277,13 @@ def compare_variable(name, var1, var2, np):
     return text
 
 
+def cap_lines(lines, hint):
+    """The first MAX_DETAIL_LINES lines; if there are more, a line counting the rest and `hint`."""
+    if len(lines) <= MAX_DETAIL_LINES:
+        return lines
+    return lines[:MAX_DETAIL_LINES] + [f"... and {len(lines) - MAX_DETAIL_LINES} additional; {hint}"]
+
+
 def compare_data(path1, path2):
     """Compare the values of every variable in two NetCDF files (`ncdump -h` shows only the metadata).
 
@@ -310,7 +320,8 @@ def compare_data(path1, path2):
 
     if not lines:
         return "identical", ""
-    return "differ", "\n".join([f"{len(lines)} of {n_variables} variables differ:"] + lines)
+    hint = "to see them all, use dev/test/nccmp.sh (nccmp) on the two files"
+    return "differ", "\n".join([f"{len(lines)} of {n_variables} variables differ:"] + cap_lines(lines, hint))
 
 
 class Grib2Unavailable(Exception):
@@ -473,7 +484,8 @@ def compare_grib2(path1, path2, threads=1):
 
     if not lines:
         return "identical", ""
-    return "differ", "\n".join([f"{len(lines)} of {n_records} records differ:"] + lines)
+    hint = "to see them all, use dev/test/g2cmp.sh (wgrib2) on the two files"
+    return "differ", "\n".join([f"{len(lines)} of {n_records} records differ:"] + cap_lines(lines, hint))
 
 
 def is_text(path):

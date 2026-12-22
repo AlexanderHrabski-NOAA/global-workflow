@@ -518,6 +518,28 @@ def test_data_value_difference(trees):
     assert "v(x): 1 of 2 values differ, max abs difference 1.5" in text
 
 
+def many_vars_cdl(n, value):
+    """CDL with n float variables v0..v{n-1}, each holding `value`."""
+    decl = " ".join(f"float v{i}(x) ;" for i in range(n))
+    data = " ".join(f"v{i} = {value} ;" for i in range(n))
+    return f"netcdf t {{ dimensions: x = 2 ; variables: {decl} data: {data} }}"
+
+
+@need_netcdf
+@need_netcdf4
+@pytest.mark.parametrize("n, shown, extra", [(20, 20, 0), (25, 20, 5)])
+def test_data_detail_is_capped(trees, n, shown, extra):
+    status, text = data_of(trees, many_vars_cdl(n, "1, 2"), many_vars_cdl(n, "1, 3"))
+    assert status == "differ"
+    lines = text.splitlines()
+    assert lines[0] == f"{n} of {n} variables differ:"
+    assert sum("values differ" in line for line in lines) == shown
+    if extra:
+        assert lines[-1].startswith(f"... and {extra} additional;") and "nccmp.sh" in lines[-1]
+    else:
+        assert "additional" not in text
+
+
 @need_netcdf
 @need_netcdf4
 def test_data_identical_values_in_differently_stored_files(trees):
@@ -733,6 +755,23 @@ def test_grib2_value_difference(trees):
     assert "1 of 2 records differ:" in text
     assert "#1 d=2021122018:TMP:2 m above ground:anl: 1 of 8 values differ, max abs difference 0.5" in text
     assert "UGRD" not in text
+
+
+@need_wgrib2
+@pytest.mark.parametrize("n, shown, extra", [(20, 20, 0), (25, 20, 5)])
+def test_grib2_detail_is_capped(trees, n, shown, extra):
+    def levels(values):
+        return b"".join(grib2_message(list(values), category=0, number=0, level=level) for level in range(1, n + 1))
+
+    status, text = grib2_data_of(trees, levels(TEMPERATURE), levels((1, 2, 3, 4, 5, 6, 7, 8.5)))
+    assert status == "differ"
+    lines = text.splitlines()
+    assert lines[0] == f"{n} of {n} records differ:"
+    assert sum("values differ" in line for line in lines) == shown
+    if extra:
+        assert lines[-1].startswith(f"... and {extra} additional;") and "g2cmp.sh" in lines[-1]
+    else:
+        assert "additional" not in text
 
 
 @need_wgrib2

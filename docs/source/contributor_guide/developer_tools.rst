@@ -116,7 +116,7 @@ Progress messages go to stdout only. The report is written under ``$HOMEglobal/l
    * - ``summary.log``
      - An overview table with one row per cycle (files only in tree 1, only in tree 2, content differs, unreadable), then for each cycle the list of files that exist in only one tree and the differing files grouped by extension. The same text is printed to stdout. It ends with ``RESULT: trees are bit-for-bit IDENTICAL`` or ``RESULT: trees DIFFER``.
    * - ``<YYYYMMDDHH>.diff``
-     - One file per cycle: that cycle's summary, the number of differing files and how many are diffable, then the diffs, grouped by extension. For a NetCDF file, the header diff is followed by the variable value comparison. For a GRIB2 file, the record value comparison.
+     - One file per cycle: that cycle's summary, the number of differing files and how many are diffable, then the diffs, grouped by extension. For a NetCDF file, the header diff is followed by the variable value comparison. For a GRIB2 file, the record value comparison. Each value comparison lists at most 20 differing variables or records; the rest are counted in a final "and N additional" line that points to ``nccmp.sh`` or ``g2cmp.sh`` for the full list.
    * - ``no_cycle.diff``
      - The same for files that are not inside any ``<run>.YYYYMMDD/HH/`` directory.
 
