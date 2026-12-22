@@ -56,7 +56,7 @@ UFS_configure() {
         local CMEPS_RESTART_DIR="CMEPS_RESTART/"
         local CPLMODE="${cplmode}"
         local CMEPS_PIO_FORMAT='pnetcdf'
-        local CMEPS_PIO_STRIDE=4
+        local CMEPS_PIO_STRIDE=${CMEPS_PIO_STRIDE:-4}
         local CMEPS_PIO_IOTASKS=-99
         local CMEPS_PIO_REARR='box'
         local CMEPS_PIO_ROOT=-99

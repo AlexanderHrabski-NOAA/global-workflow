@@ -74,7 +74,7 @@ CICE_namelists() {
     local CICE_ICE_IC='cice_model.res.nc'
     local CICE_RESTART_DEFLATE=0
     local CICE_RESTART_CHUNK=0,0
-    local CICE_RESTART_STRIDE=-99
+    local CICE_RESTART_STRIDE=${CICE_RESTART_STRIDE:--99}
     local CICE_RESTART_ROOT=-99
     local CICE_RESTART_REARR="box"
     local CICE_RESTART_IOTASKS=-99
@@ -101,7 +101,7 @@ CICE_namelists() {
     local CICE_HISTORY_IOTASKS=-99
     local CICE_HISTORY_REARR="box"
     local CICE_HISTORY_ROOT=-99
-    local CICE_HISTORY_STRIDE=-99
+    local CICE_HISTORY_STRIDE=${CICE_HISTORY_STRIDE:--99}
     local CICE_HISTORY_CHUNK=0,0
     local CICE_HISTORY_DEFLATE=0
     local CICE_HISTORY_PREC=4

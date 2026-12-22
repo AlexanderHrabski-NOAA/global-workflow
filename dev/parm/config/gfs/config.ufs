@@ -401,6 +401,9 @@ if [[ "${skip_mediator}" == "false" ]]; then
   export cpl=".true."
   export nthreads_mediator=${nthreads_fv3}  # Use same threads as FV3
   export CCPP_SUITE="FV3_GFS_v17_coupled_p8_ugwpv1"  # TODO: Does this include FV3_GFS_v17_p8?  Can this be used instead of FV3_GFS_v17_p8?
+  if [[ "${RUN}" = gfs && "${mom6_res:-}" = "008" ]]; then
+    export CMEPS_PIO_STRIDE=24
+  fi
 fi
 
 # MOM6 specific settings
@@ -537,7 +540,7 @@ if [[ "${skip_mom6}" == "false" ]]; then
       elif [[ "${RUN}" = gdas ]]; then
         ntasks_mom6=1920
       elif [[ "${RUN}" = gfs ]]; then
-        ntasks_mom6=1920
+        ntasks_mom6=1280
       else
         ntasks_mom6=1320
       fi
@@ -628,10 +631,12 @@ if [[ "${skip_cice6}" == "false" ]]; then
       cice6_processor_shape="slenderX2"
       ;;
     "008")
-      # Blocks (NX_GLB=4500): gfs 6x1649, enkfgdas 36x1649, gdas 9x1649.
+      # Blocks (NX_GLB=4500): gfs 12x1649, enkfgdas 36x1649, gdas 9x1649.
       if [[ "${RUN}" = gfs ]]; then
-        ntasks_cice6=1000
+        ntasks_cice6=750
         cice6_processor_shape="slenderX2"
+        CICE_RESTART_STRIDE=48
+        CICE_HISTORY_STRIDE=48
       elif [[ "${RUN}" = enkfgdas ]]; then
         ntasks_cice6=250
         cice6_processor_shape="slenderX2"
@@ -649,6 +654,7 @@ if [[ "${skip_cice6}" == "false" ]]; then
   # CICE6 runs on the same domain decomposition as MOM6
   export nthreads_cice6 ntasks_cice6
   export cice6_processor_shape
+  export CICE_RESTART_STRIDE CICE_HISTORY_STRIDE
 fi
 
 # WW3 specific settings
