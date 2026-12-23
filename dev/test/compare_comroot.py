@@ -281,7 +281,8 @@ def cap_lines(lines, hint):
     """The first MAX_DETAIL_LINES lines; if there are more, a line counting the rest and `hint`."""
     if len(lines) <= MAX_DETAIL_LINES:
         return lines
-    return lines[:MAX_DETAIL_LINES] + [f"... and {len(lines) - MAX_DETAIL_LINES} additional; {hint}"]
+    FIELD_NUM_CORRECTION = MAX_DETAIL_LINES + 2 #two extra output lines before records listed
+    return lines[:MAX_DETAIL_LINES] + [f"... and {len(lines) - FIELD_NUM_CORRECTION} additional; {hint}"]
 
 
 def compare_data(path1, path2):
