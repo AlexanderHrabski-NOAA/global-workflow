@@ -401,9 +401,9 @@ if [[ "${skip_mediator}" == "false" ]]; then
   export cpl=".true."
   export nthreads_mediator=${nthreads_fv3}  # Use same threads as FV3
   export CCPP_SUITE="FV3_GFS_v17_coupled_p8_ugwpv1"  # TODO: Does this include FV3_GFS_v17_p8?  Can this be used instead of FV3_GFS_v17_p8?
-  if [[ "${RUN}" = gfs && "${mom6_res:-}" = "008" ]]; then
-    export CMEPS_PIO_STRIDE=24
-  fi
+  #if [[ "${RUN}" = gfs && "${mom6_res:-}" = "008" ]]; then
+    #export CMEPS_PIO_STRIDE=24
+  #fi
 fi
 
 # MOM6 specific settings
