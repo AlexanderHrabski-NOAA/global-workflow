@@ -905,6 +905,11 @@ MOM6_out() {
     if [[ -s "${DATA}/mom6_history_manifest" ]]; then
         local tile_base target
         while read -r tile_base target; do
+            # MOM6 writes no file at model start (e.g. f000 without IAU); partial sets still fail in the combine
+            if ! compgen -G "${tile_base}.[0-9][0-9][0-9][0-9]" > /dev/null; then
+                echo "WARNING: no MOM6 tiles for '${tile_base}', skipping '${target}'"
+                continue
+            fi
             echo "${USHglobal}/mom6_combine_tiles.sh history ${tile_base} ${MOM6_IO_NTILES} ${target}" >> "${cmdfile}"
         done < "${DATA}/mom6_history_manifest"
     fi
