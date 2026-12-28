@@ -76,7 +76,7 @@ CICE_namelists() {
     local CICE_RESTART_CHUNK=0,0
     local CICE_RESTART_STRIDE=${CICE_RESTART_STRIDE:--99}
     local CICE_RESTART_ROOT=-99
-    local CICE_RESTART_REARR="box"
+    local CICE_RESTART_REARR="subset"
     local CICE_RESTART_IOTASKS=-99
     local CICE_RESTART_FORMAT="pnetcdf2"
     local CICE_RESTART_MOD='none'
@@ -99,7 +99,7 @@ CICE_namelists() {
     local CICE_HISTORY_DIR="./CICE_OUTPUT/"
     local CICE_INCOND_DIR="./CICE_OUTPUT/"
     local CICE_HISTORY_IOTASKS=-99
-    local CICE_HISTORY_REARR="box"
+    local CICE_HISTORY_REARR="subset"
     local CICE_HISTORY_ROOT=-99
     local CICE_HISTORY_STRIDE=${CICE_HISTORY_STRIDE:--99}
     local CICE_HISTORY_CHUNK=0,0
