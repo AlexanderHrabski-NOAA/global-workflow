@@ -401,9 +401,9 @@ if [[ "${skip_mediator}" == "false" ]]; then
   export cpl=".true."
   export nthreads_mediator=${nthreads_fv3}  # Use same threads as FV3
   export CCPP_SUITE="FV3_GFS_v17_coupled_p8_ugwpv1"  # TODO: Does this include FV3_GFS_v17_p8?  Can this be used instead of FV3_GFS_v17_p8?
-  #if [[ "${RUN}" = gfs && "${mom6_res:-}" = "008" ]]; then
-    #export CMEPS_PIO_STRIDE=24
-  #fi
+  if [[ ("${RUN}" = gfs || "${RUN}" = gdas) && "${mom6_res:-}" = "008" ]]; then
+    export CMEPS_PIO_STRIDE=4 # default; 24 doubled restart write time
+  fi
 fi
 
 # MOM6 specific settings
@@ -537,9 +537,7 @@ if [[ "${skip_mom6}" == "false" ]]; then
     "008")
       if [[ "${RUN}" = enkfgdas ]]; then
         ntasks_mom6=960
-      elif [[ "${RUN}" = gdas ]]; then
-        ntasks_mom6=1920
-      elif [[ "${RUN}" = gfs ]]; then
+      elif [[ "${RUN}" = gfs || "${RUN}" = gdas ]]; then
         ntasks_mom6=1280
       else
         ntasks_mom6=1320
@@ -631,12 +629,12 @@ if [[ "${skip_cice6}" == "false" ]]; then
       cice6_processor_shape="slenderX2"
       ;;
     "008")
-      # Blocks (NX_GLB=4500): gfs 12x1649, enkfgdas 36x1649, gdas 9x1649.
-      if [[ "${RUN}" = gfs ]]; then
+      # Blocks (NX_GLB=4500): gfs/gdas 12x1649, enkfgdas 36x1649, others 9x1649.
+      if [[ "${RUN}" = gfs || "${RUN}" = gdas ]]; then
         ntasks_cice6=750
         cice6_processor_shape="slenderX2"
-        CICE_RESTART_STRIDE=48
-        CICE_HISTORY_STRIDE=48
+        CICE_RESTART_STRIDE=4 # default; tune here
+        CICE_HISTORY_STRIDE=4
       elif [[ "${RUN}" = enkfgdas ]]; then
         ntasks_cice6=250
         cice6_processor_shape="slenderX2"
