@@ -194,18 +194,127 @@ replacing a token with a hard-coded value is not, even when it should be.
 Additional MOM6 and CICE6 input overrides
 """""""""""""""""""""""""""""""""""""""""
 
-``input.nml`` and ``diag_table`` are rendered into the run directory from
-``${PARMglobal}/ufs/global_control.nml.IN`` and ``${PARMglobal}/ufs/fv3/diag_table``
-respectively, and each hold both FV3 and MOM6 content, because FMS opens only one
-of each. Therefore, no MOM6-specific ``MOM6/input.nml`` exists. MOM6's share of
-``input.nml`` is the ``&MOM_input_nml`` group, and its share of ``diag_table`` is
-the ``"ocean_model"`` and ``"ocean_model_z"`` lines.
+``input.nml`` is rendered into the run directory from
+``${PARMglobal}/ufs/global_control.nml.IN`` and holds both FV3 and MOM6 content,
+because FMS opens only one ``input.nml``. Therefore, no MOM6-specific
+``MOM6/input.nml`` exists; MOM6's share of it is the ``&MOM_input_nml`` group.
+
+FMS likewise opens only one ``diag_table``, but the workflow assembles it from
+per-component files, so MOM6's share has its own file. See :ref:`diag_field_tables`.
 
 ``MOM_layout``, ``MOM_override`` and ``MOM_channels`` are staged from
 ``${FIXglobal}/mom6/${OCNRES}``. Overriding this default location is possible via the fix file overrides, not by
 the variables above. Also note that, by default ``MOM_layout`` is not read by MOM6:
 it opens only the files listed in ``parameter_filename`` in ``&MOM_input_nml``, which includes only
 ``MOM_input`` and ``MOM_override`` by default.
+
+.. _diag_field_tables:
+
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+Diag table and field table
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+FMS reads two tables from the forecast run directory: ``diag_table`` lists the fields
+the model writes, and ``field_table`` lists the atmospheric tracers. The forecast job
+assembles both from smaller block files in ``${PARMglobal}/ufs/fv3``, chosen by the
+components and options in use. The assembly is done by ``FV3_diag_table`` and
+``FV3_field_table`` in ``ush/parsing_namelists_fv3.sh``. The assembled ``diag_table`` is
+saved as ``ufs.diag_table`` in the ``conf`` directory of the COM structure.
+
+diag_table
+""""""""""
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Block
+     - Contents
+   * - ``diag_table.atm.core``
+     - Atmosphere fields common to forecast and DA cycles, and the ``fv3_history`` and
+       ``fv3_history2d`` file entries
+   * - ``diag_table.atm.fcst``
+     - Additional atmosphere fields for forecasts; used with ``diag_table.atm.core``
+   * - ``diag_table.atm.native``
+     - Complete atmosphere table for the EnKF forecast without quilting or a Gaussian
+       output grid; used instead of ``diag_table.atm.core``
+   * - ``diag_table.ocn.fcst``
+     - Ocean fields for forecast products
+   * - ``diag_table.ocn.da``
+     - Ocean fields for DA cycles
+   * - ``diag_table.ocn.sfs``
+     - Ocean fields for SFS
+   * - ``diag_table.aero``
+     - Aerosol fields
+   * - ``diag_table_aod``
+     - Aerosol optical depth fields; always included
+
+The blocks are chosen by these variables:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 25 50
+
+   * - Variable
+     - Set in
+     - Used
+   * - ``ATM_DIAG_TABLES``
+     - ``config.fcst``, ``config.efcs``
+     - Always. A space-separated list of files.
+   * - ``MOM6_DIAG_TABLE``
+     - ``config.ocn``
+     - When the ocean is active (``cplflx=.true.``)
+   * - ``AERO_DIAG_TABLE``
+     - ``config.aero``
+     - When set
+   * - ``DIAG_TABLE_APPEND``
+     - Defaults to ``diag_table_aod``
+     - Always
+
+To add an output field, add it to the block for its component. A field needed by both
+forecast and DA cycles belongs in ``diag_table.atm.core``. The format of each entry is
+described at the end of that file. The order of the blocks does not matter, but a field
+may appear only once per output file across the blocks that are used together, and each
+output file must be defined by one of them.
+
+The blocks are rendered with ``atparse``. ``@[FV3_HISTORY_FREQ]`` is the output frequency,
+in hours, of the ``fv3_history`` entries. It is 0 (every time step) unless
+``FV3_HISTORY_FREQ`` is set, as ``config.fcst`` does for SFS.
+
+field_table
+"""""""""""
+
+The microphysics scheme (``imp_physics``) determines the blocks, which are listed in
+``FIELD_TABLES`` and ``FIELD_TABLES_NONPROG`` in ``config.fcst``. Both are space-separated
+lists of files.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Block
+     - Contents
+   * - ``field_table.zhaocarr``, ``field_table.wsm6``, ``field_table.gfdl``,
+       ``field_table.thompson``
+     - Base tracers for each microphysics scheme
+   * - ``field_table.thompson_aero``
+     - Base tracers for aerosol-aware Thompson, used by the global-nest suites
+   * - ``field_table.mp_aero``
+     - Water- and ice-friendly aerosols for aerosol-aware Thompson
+   * - ``field_table.sgs_tke``
+     - Subgrid turbulent kinetic energy. Added for Thompson, and for the other schemes
+       when ``satmedmf=.true.``
+   * - ``field_table.sigmab``
+     - Prognostic updraft area fraction, added when ``progsigma=.true.``
+   * - ``field_table.cld_amt``
+     - Non-prognostic cloud amount for GFDL
+   * - ``field_table.aero``
+     - Aerosol tracers, added when ``AERO_FIELD_TABLE`` is set
+
+Unlike in ``diag_table``, order matters here. The model treats the last ``dnats`` tracers
+as non-prognostic, so the table is assembled as ``FIELD_TABLES``, then
+``AERO_FIELD_TABLE``, then ``FIELD_TABLES_NONPROG``. A new non-prognostic tracer must go
+in ``FIELD_TABLES_NONPROG`` and be counted in ``dnats``.
 
 .. _ufs_tracing:
 

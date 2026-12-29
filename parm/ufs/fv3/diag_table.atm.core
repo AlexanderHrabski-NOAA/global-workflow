@@ -1,16 +1,6 @@
-"fv3_history",    0,  "hours",  1,  "hours",  "time"
-"fv3_history2d",  0,  "hours",  1,  "hours",  "time"
-"@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr", 1, "hours", 1, "hours", "time", 1,  "hours"
-
-"ocean_model",    "geolon",    "geolon",   "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model",    "geolat",    "geolat",   "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model",    "SSH",       "ave_ssh",  "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model",    "MLD_0125",  "MLD",      "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model_z",  "u",         "u",        "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model_z",  "v",         "v",        "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model_z",  "h",         "h",        "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model_z",  "salt",      "Salt",     "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
-"ocean_model_z",  "temp",      "Temp",     "@[MOM6_OUTPUT_DIR]/ocn%4yr%2mo%2dy%2hr",  "all",  .false.,  "none",  2
+# Atmosphere fields common to forecast and DA cycles
+"fv3_history",    @[FV3_HISTORY_FREQ],  "hours",  1,  "hours",  "time"
+"fv3_history2d",  @[FV3_HISTORY_FREQ],  "hours",  1,  "hours",  "time"
 
 "gfs_dyn",     "ucomp",       "ugrd",         "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "vcomp",       "vgrd",         "fv3_history",    "all",  .false.,  "none",  2
@@ -24,13 +14,12 @@
 "gfs_dyn",     "ice_nc",      "nccice",       "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "rain_nc",     "nconrd",       "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "o3mr",        "o3mr",         "fv3_history",    "all",  .false.,  "none",  2
-#"gfs_dyn",     "cld_amt",     "cld_amt",      "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "delp",        "dpres",        "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "delz",        "delz",         "fv3_history",    "all",  .false.,  "none",  2
 #"gfs_dyn",     "pfhy",        "preshy",       "fv3_history",    "all",  .false.,  "none",  2
 #"gfs_dyn",     "pfnh",        "presnh",       "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "w",           "dzdt",         "fv3_history",    "all",  .false.,  "none",  2
-"gfs_dyn",     "omga",        "omga",         "fv3_history",    "all",  .false.,  "none",  2
+"gfs_dyn",     "omga",         "omga",         "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "ps",          "pressfc",      "fv3_history",    "all",  .false.,  "none",  2
 "gfs_dyn",     "hs",          "hgtsfc",       "fv3_history",    "all",  .false.,  "none",  2
 
@@ -185,7 +174,6 @@
 "gfs_sfc",     "xzts",          "xzts",         "fv3_history2d",  "all",  .false.,  "none",  2
 "gfs_sfc",     "d_conv",        "dconv",        "fv3_history2d",  "all",  .false.,  "none",  2
 "gfs_sfc",     "qrain",         "qrain",        "fv3_history2d",  "all",  .false.,  "none",  2
-
 
 #=============================================================================================
 #

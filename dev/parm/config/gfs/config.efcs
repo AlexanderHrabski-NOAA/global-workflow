@@ -70,9 +70,9 @@ export SPPT_LOGIT=".true."
 export SPPT_SFCLIMIT=".true."
 
 if [[ "${QUILTING}" == ".true." ]] && [[ "${OUTPUT_GRID}" == "gaussian_grid" ]]; then
-    export DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table_da"
+    export ATM_DIAG_TABLES="${PARMglobal}/ufs/fv3/diag_table.atm.core"
 else
-    export DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table_da_orig"
+    export ATM_DIAG_TABLES="${PARMglobal}/ufs/fv3/diag_table.atm.native"
 fi
 
 # Model config option for Ensemble

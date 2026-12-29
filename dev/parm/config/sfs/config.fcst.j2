@@ -131,13 +131,13 @@ export satmedmf=".true."
 export isatmedmf=1
 export tte_edmf=".true."
 tbf=""
-if [[ "${satmedmf}" == ".true." ]]; then tbf="_satmedmf" ; fi
+if [[ "${satmedmf}" == ".true." ]]; then tbf="${PARMglobal}/ufs/fv3/field_table.sgs_tke" ; fi
 
 #Convection schemes
 export progsigma=".true."
 export cscale=0.2
 tbp=""
-if [[ "${progsigma}" == ".true." ]]; then tbp="_progsigma" ; fi
+if [[ "${progsigma}" == ".true." ]]; then tbp="${PARMglobal}/ufs/fv3/field_table.sigmab" ; fi
 
 # Radiation options
 if [[ "${DO_AERO_FCST}" == "YES" ]]; then
@@ -164,6 +164,7 @@ export iopt_trs="2"
 
 # Microphysics configuration
 export dnats=0
+export FIELD_TABLES_NONPROG=""  # must hold the dnats non-prognostic tracers
 export cal_pre=".true."
 export do_sat_adj=".false."
 export random_clds=".true."
@@ -171,17 +172,17 @@ export random_clds=".true."
 case ${imp_physics} in
     99) # ZhaoCarr
         export ncld=1
-        export FIELD_TABLE="${PARMglobal}/ufs/fv3/field_table_zhaocarr${tbf}${tbp}"
+        export FIELD_TABLES="${PARMglobal}/ufs/fv3/field_table.zhaocarr ${tbf} ${tbp}"
         export nwat=2
         ;;
     6)  # WSM6
         export ncld=2
-        export FIELD_TABLE="${PARMglobal}/ufs/fv3/field_table_wsm6${tbf}${tbp}"
+        export FIELD_TABLES="${PARMglobal}/ufs/fv3/field_table.wsm6 ${tbf} ${tbp}"
         export nwat=6
         ;;
     8)  # Thompson
         export ncld=2
-        export FIELD_TABLE="${PARMglobal}/ufs/fv3/field_table_thompson_noaero_tke${tbp}"
+        export FIELD_TABLES="${PARMglobal}/ufs/fv3/field_table.thompson ${PARMglobal}/ufs/fv3/field_table.sgs_tke ${tbp}"
         export nwat=6
 
         export cal_pre=".false."
@@ -210,9 +211,10 @@ case ${imp_physics} in
         ;;
     11) # GFDL
         export ncld=5
-        export FIELD_TABLE="${PARMglobal}/ufs/fv3/field_table_gfdl${tbf}${tbp}"
+        export FIELD_TABLES="${PARMglobal}/ufs/fv3/field_table.gfdl ${tbf} ${tbp}"
         export nwat=6
         export dnats=1
+        export FIELD_TABLES_NONPROG="${PARMglobal}/ufs/fv3/field_table.cld_amt"
         export cal_pre=".false."
         export do_sat_adj=".true."
         export random_clds=".false."
@@ -260,10 +262,9 @@ export FSICS="0"
 
 #---------------------------------------------------------------------
 # Write more variables to output
+export ATM_DIAG_TABLES="${PARMglobal}/ufs/fv3/diag_table.atm.core ${PARMglobal}/ufs/fv3/diag_table.atm.fcst"
 if [[ "${RUN}" == "sfs" ]]; then
-  export DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table_sfs"
-else
-  export DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table"
+  export FV3_HISTORY_FREQ=6
 fi
 
 # Write gfs restart files to rerun fcst from any break point

@@ -30,63 +30,15 @@ FV3_namelists_nest() {
         only_input_nml="NO"
     fi
 
-    # setup the tables
-    DIAG_TABLE=${DIAG_TABLE:-${PARMglobal}/ufs/fv3/diag_table}
-    DIAG_TABLE_APPEND=${DIAG_TABLE_APPEND:-${PARMglobal}/ufs/fv3/diag_table_aod}
-    FIELD_TABLE=${FIELD_TABLE:-${PARMglobal}/ufs/fv3/field_table}
-
     # set cdmbgwd
     if ((gwd_opt == 2)) && [[ ${do_gsl_drag_ls_bl} == ".true." ]]; then
         cdmbgwd=${cdmbgwd_gsl}
     fi
 
-    # ensure non-prognostic tracers are set
-    dnats=${dnats:-0}
-
     if [[ "${only_input_nml:-NO}" == "NO" ]]; then
-        # build the diag_table
-        {
-            echo "UFS_Weather_Model_Forecast"
-            if [[ "${DOIAU}" = "YES" ]]; then
-                echo "${previous_cycle:0:4} ${previous_cycle:4:2} ${previous_cycle:6:2} ${previous_cycle:8:2} 0 0"
-            else
-                echo "${current_cycle:0:4} ${current_cycle:4:2} ${current_cycle:6:2} ${current_cycle:8:2} 0 0"
-            fi
-            cat "${DIAG_TABLE}"
-            if [[ -n "${AERO_DIAG_TABLE:-}" ]]; then
-                cat "${AERO_DIAG_TABLE}"
-            fi
-            cat "${DIAG_TABLE_APPEND}"
-        } >> diag_table_template
-
-        local template=diag_table_template
-        local SYEAR=${current_cycle:0:4}
-        local SMONTH=${current_cycle:4:2}
-        local SDAY=${current_cycle:6:2}
-        local CHOUR=${current_cycle:8:2}
-        local MOM6_OUTPUT_DIR="./MOM6_OUTPUT"
-
-        atparse < "${template}" >> "diag_table"
-
-        # build field_table
-        if [[ -n "${AERO_FIELD_TABLE:-}" ]]; then
-            nrec=$(wc -l < "${FIELD_TABLE}")
-            prec=${nrec}
-            if ((dnats > 0)); then
-                prec=$(grep -F -n TRACER "${FIELD_TABLE}" 2> /dev/null | tail -n "${dnats}" | head -1 | cut -d: -f1)
-                prec=${prec:-0}
-                prec=$((prec > 0 ? prec - 1 : prec))
-            fi
-            {
-                head -n "${prec}" "${FIELD_TABLE}"
-                cat "${AERO_FIELD_TABLE}"
-                tail -n $((nrec - prec)) "${FIELD_TABLE}"
-            } > field_table
-            # add non-prognostic tracers from additional table
-            dnats=$((dnats + dnats_aero))
-        else
-            cpreq "${FIELD_TABLE}" field_table
-        fi
+        # defined in parsing_namelists_fv3.sh
+        FV3_diag_table
+        FV3_field_table
     fi # only_input_nml
 
     if [[ "${namelist_mode}" == "global" ]]; then

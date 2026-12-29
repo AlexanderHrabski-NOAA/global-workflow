@@ -15,6 +15,13 @@ export DO_OCN_PERT_EPBL="NO"  # In MOM_input, this variable determines PERT_EPBL
 export MOM6_INPUT_TEMPLATE="{{ MOM6_INPUT_TEMPLATE }}"
 export MOM6_DATA_TABLE_TEMPLATE="{{ MOM6_DATA_TABLE_TEMPLATE }}"
 
+# MOM6 block of the diag_table
+if [[ "${RUN}" == "sfs" ]]; then
+  export MOM6_DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table.ocn.sfs"
+else
+  export MOM6_DIAG_TABLE="${PARMglobal}/ufs/fv3/diag_table.ocn.fcst"
+fi
+
 # Templated variables in MOM_input_template
 export MOM6_USE_LI2016="True" # set to False for restart reproducibility
 export MOM6_THERMO_SPAN="False"
