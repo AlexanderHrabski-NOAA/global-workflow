@@ -16,164 +16,70 @@ the archive, and writes a detailed log under
 `${HOME}/hpss_transfer_outputs`.
 
 Examples:
-  $0 --local-dir /lfs/h2/emc/da/noscrub/catherine.thomas/obs/2026 --archive-name obs-2026
-  $0 --local-dir /lfs/path/a --local-dir /lfs/path/b --archive-name case-data
-  $0 --local-dir /lfs/path/a --local-dir-sub obs --local-dir-sub data --archive-name selected-data
-EOF
-}
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --local-dir)
-            [[ $# -ge 2 ]] || { echo "ERROR: --local-dir requires a directory" >&2; exit 1; }
-            LOCAL_DIRS+=("$2")
-            shift 2
-            ;;
-        --local-dir-sub)
-            [[ $# -ge 2 ]] || { echo "ERROR: --local-dir-sub requires a directory" >&2; exit 1; }
-            LOCAL_DIR_SUBS+=("$2")
-            shift 2
-            ;;
-        --archive-name)
-            [[ $# -ge 2 ]] || { echo "ERROR: --archive-name requires a name" >&2; exit 1; }
-            ARCHIVE_NAME="$2"
-            shift 2
-            ;;
-        --hpss-dir)
-            [[ $# -ge 2 ]] || { echo "ERROR: --hpss-dir requires a path" >&2; exit 1; }
-            HPSS_DIR="$2"
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "ERROR: unknown argument: $1" >&2
-            usage >&2
-            exit 1
-            ;;
-    esac
-done
+```bash
+# Submit one directory.
+dev/ush/wcoss_to_hpss.sh \
+  --local-dir /lfs/h2/emc/da/noscrub/catherine.thomas/obs/2026 \
+  --archive-name obs-2026
 
-HPSS_DIR="${HPSS_DIR:-${DEFAULT_HPSS_DIR}}"
+# Submit several directories.
+dev/ush/wcoss_to_hpss.sh \
+  --local-dir /lfs/path/a \
+  --local-dir /lfs/path/b \
+  --archive-name case-data
 
-if [[ ${#LOCAL_DIRS[@]} -eq 0 ]]; then
-    echo "ERROR: at least one --local-dir is required" >&2
-    exit 1
-fi
-
-if [[ -z "${ARCHIVE_NAME}" ]]; then
-    echo "ERROR: --archive-name is required" >&2
-    exit 1
-fi
-
-if [[ "${ARCHIVE_NAME}" == */* ]]; then
-    echo "ERROR: archive name must not contain a path: ${ARCHIVE_NAME}" >&2
-    exit 1
-fi
-
-if [[ "${ARCHIVE_NAME}" != *.tar ]]; then
-    ARCHIVE_NAME="${ARCHIVE_NAME}.tar"
-fi
-
-for local_dir in "${LOCAL_DIRS[@]}"; do
-    local_dir="${local_dir%/}"
-    if [[ "${local_dir}" != /lfs/* ]]; then
-        echo "ERROR: --local-dir must begin with /lfs/: ${local_dir}" >&2
-        exit 1
-    fi
-    if [[ ! -d "${local_dir}" ]]; then
-        echo "ERROR: local directory does not exist: ${local_dir}" >&2
-        exit 1
-    fi
-done
-
-if [[ ${#LOCAL_DIR_SUBS[@]} -gt 0 ]]; then
-    if [[ ${#LOCAL_DIRS[@]} -ne 1 ]]; then
-        echo "ERROR: --local-dir-sub can be used with only one --local-dir" >&2
-        exit 1
-    fi
-
-    for subdir in "${LOCAL_DIR_SUBS[@]}"; do
-        if [[ "${subdir}" == /* || "${subdir}" == *"/../"* || "${subdir}" == ".." ]]; then
-            echo "ERROR: --local-dir-sub must be relative and stay below LOCAL_DIR: ${subdir}" >&2
-            exit 1
-        fi
-        if [[ ! -d "${LOCAL_DIRS[0]%/}/${subdir}" ]]; then
-            echo "ERROR: local subdirectory does not exist: ${LOCAL_DIRS[0]%/}/${subdir}" >&2
-            exit 1
-        fi
-    done
-fi
-
-HPSS_TAR="${HPSS_DIR}/${ARCHIVE_NAME}"
-HPSS_INDEX="${HPSS_TAR}.idx"
-
-trap 'rc=$?; echo "TRANSFER FAILED: ${HPSS_TAR:-unknown archive}"; echo "Log file: ${LOG_FILE}"; exit ${rc}' ERR
-
-echo "Archive name: ${ARCHIVE_NAME}"
-echo "HPSS destination: ${HPSS_DIR}"
-echo "Local directories:"
-printf '  %s\n' "${LOCAL_DIRS[@]}"
-if [[ ${#LOCAL_DIR_SUBS[@]} -gt 0 ]]; then
-    echo "Selected subdirectories:"
-    printf '  %s\n' "${LOCAL_DIR_SUBS[@]}"
-fi
-
-if hsi "ls -d ${HPSS_DIR}" >/dev/null 2>&1; then
-    echo "HPSS directory exists; skipping creation: ${HPSS_DIR}"
-else
-    echo "Creating HPSS directory: ${HPSS_DIR}"
-    hsi "mkdir -p ${HPSS_DIR}"
-fi
-
-if hsi "ls ${HPSS_TAR}" > /dev/null 2>&1; then
-    echo "Overwriting existing HPSS archive: ${HPSS_TAR}"
-    hsi "rm ${HPSS_TAR}"
-else
-    echo "No tar named ${HPSS_TAR} exists; creating new archive"
-fi
-if hsi "ls ${HPSS_INDEX}" > /dev/null 2>&1; then
-    echo "Overwriting existing HPSS index: ${HPSS_INDEX}"
-    hsi "rm ${HPSS_INDEX}"
-fi
-
-echo "Creating archive: ${HPSS_TAR}"
-create_htar_archive() {
-    set +e
-    if [[ ${#LOCAL_DIR_SUBS[@]} -gt 0 ]]; then
-        cd "${LOCAL_DIRS[0]%/}"
-        htar -cvhPf "${HPSS_TAR}" "${LOCAL_DIR_SUBS[@]}"
-    elif [[ ${#LOCAL_DIRS[@]} -eq 1 ]]; then
-        local_dir="${LOCAL_DIRS[0]%/}"
-        cd "$(dirname "${local_dir}")"
-        htar -cvhPf "${HPSS_TAR}" "$(basename "${local_dir}")"
-    else
-        htar -cvhPf "${HPSS_TAR}" "${LOCAL_DIRS[@]}"
-    fi
-    htar_rc=$?
-    set -e
-
-    if [[ ${htar_rc} -ne 0 ]]; then
-        echo "ERROR: htar failed with return status ${htar_rc}"
-        if grep -Fq "hpss_WriteList error -27" "${LOG_FILE}"; then
-            echo "ERROR: HPSS write failed: hpss_WriteList error -27"
-            echo "ERROR: the archive reached an HPSS size limit; split it into smaller tar files below 500 GiB"
-        fi
-        echo "TRANSFER FAILED: ${HPSS_TAR}"
-        echo "Log file: ${LOG_FILE}"
-        exit "${htar_rc}"
-    fi
-}
-create_htar_archive
-
-hsi "ls -l ${HPSS_TAR}"
-echo "TRANSFER SUCCESSFUL: ${HPSS_TAR}"
-echo "Log file: ${LOG_FILE}"
-echo "===== HPSS transfer job finished: $(date -u '+%Y-%m-%d %H:%M:%S UTC') ====="
-trap - ERR
+# Submit selected subdirectories below one directory.
+dev/ush/wcoss_to_hpss.sh \
+  --local-dir /lfs/h2/emc/gfstemp/emc.global/IC/hpssrestart \
+  --local-dir-sub gdas.20261207 \
+  --local-dir-sub gdas.20261208 \
+  --local-dir-sub enkfgdas.20261207 \
+  --local-dir-sub enkfgdas.20261208 \
+  --archive-name hpssrestart
 ```
+
+Use `--dry-run` to print the `qsub` command without submitting it. Use `--local`
+only in an interactive PBS allocation or under PBS itself.
+
+The script can also be submitted directly with `qsub -v`. The default walltime
+is 6 hours; to shorten it, use `-l walltime=`, not `-v`:
+
+```bash
+qsub -v "LOCAL_DIR=/lfs/path/a,LOCAL_DIR_SUBS=sub1:sub2,ARCHIVE_NAME=my-archive" \
+  dev/ush/wcoss_to_hpss.sh
+
+qsub -l walltime=04:00:00 -v "LOCAL_DIR=/lfs/path/a,ARCHIVE_NAME=my-archive" \
+  dev/ush/wcoss_to_hpss.sh
+```
+
+## Split archives larger than 500 GiB
+
+The script estimates the local size of each selected directory with
+`du -sL -B1` (`-L` follows symbolic links, as `htar -h` does).
+It treats 500 GiB as `500 * 1024^3` bytes.
+
+If the selected data is above 500 GiB, the script:
+
+1. measures top-level entries below the selected directory;
+2. packs entries into archive pieces below the 500 GiB limit;
+3. recursively splits a top-level directory that is itself above 500 GiB;
+4. assigns names `archive.part01.tar`, `archive.part02.tar`, and so on;
+5. prints the exact piece names, estimated sizes and contents in the job log.
+
+For example, `case-data.tar` that is 800 GiB may be planned as:
+
+```text
+Archive pieces planned: 2
+  case-data.part01.tar: 450GiB
+    gfs.20261226
+  case-data.part02.tar: 350GiB
+    gfs.20261227
+```
+
+The estimate is informational. A split piece can exceed 500 GiB if it contains
+one individual file or one indivisible directory larger than the limit. The log
+prints a `WARNING` in that case.
 
 ## What the arguments mean
 
