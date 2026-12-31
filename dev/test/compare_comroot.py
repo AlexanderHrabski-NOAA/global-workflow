@@ -225,6 +225,16 @@ def chunk_indices(shape, itemsize):
         yield slice(start, min(start + step, shape[0]))
 
 
+def same_values(a, b, np):
+    """Exact equality of non-numeric values, including variable-length arrays (NaN equals NaN)."""
+    a, b = np.asarray(a), np.asarray(b)
+    if a.dtype == object and b.dtype == object:  # variable-length: each element is an array or a string
+        return all(same_values(x, y, np) for x, y in zip(a.flat, b.flat))
+    if a.dtype.kind == "f" and b.dtype.kind == "f":
+        return np.array_equal(a, b, equal_nan=True)
+    return a.tolist() == b.tolist()
+
+
 def compare_variable(name, var1, var2, np):
     """Compare the values of one NetCDF variable in two files.
 
@@ -240,7 +250,7 @@ def compare_variable(name, var1, var2, np):
     if not numeric:
         # strings, characters, compound and variable-length types: equal or not
         try:
-            same = np.asarray(var1[...]).tolist() == np.asarray(var2[...]).tolist()
+            same = same_values(var1[...], var2[...], np)
         except ValueError:
             return f"{label}: values not compared (unsupported data type {var1.datatype})"
         return None if same else f"{label}: values differ"

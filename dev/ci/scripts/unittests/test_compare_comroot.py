@@ -659,6 +659,33 @@ def test_data_integers_are_compared_exactly(trees):
 
 @need_netcdf
 @need_netcdf4
+@pytest.mark.parametrize("kind, dims, values, changed", [
+    ("int", "(x)", "{1, 2}, {3}", "{1, 9}, {3}"),
+    ("int", "(x)", "{1, 2}, {3}", "{1}, {3}"),                  # an element changes length
+    ("float", "(x)", "{NaNf}, {2, 3}", "{NaNf}, {2, 9}"),
+    ("float", "", "{NaNf, 2}", "{NaNf, 9}"),                    # a scalar is read as a plain array
+])
+def test_data_variable_length_arrays(trees, kind, dims, values, changed):
+    cdl = "netcdf t {{ types: {}(*) vl ; dimensions: x = 2 ; variables: vl v{} ; data: v = {} ; }}"
+    same = cdl.format(kind, dims, values)
+    assert data_of(trees, same, same, "nc4", "nc4") == ("identical", "")
+    status, text = data_of(trees, same, cdl.format(kind, dims, changed), "nc4", "nc4")
+    assert status == "differ"
+    assert "values differ" in text
+
+
+@need_netcdf
+@need_netcdf4
+def test_data_strings(trees):
+    cdl = 'netcdf t {{ dimensions: x = 2 ; variables: string s(x) ; data: s = "a", "{}" ; }}'
+    assert data_of(trees, cdl.format("bb"), cdl.format("bb"), "nc4", "nc4") == ("identical", "")
+    status, text = data_of(trees, cdl.format("bb"), cdl.format("bc"), "nc4", "nc4")
+    assert status == "differ"
+    assert "s(x): values differ" in text
+
+
+@need_netcdf
+@need_netcdf4
 def test_data_variable_only_in_one_file_and_shape_mismatch(trees):
     one = "netcdf t { dimensions: x = 2 ; variables: float a(x), b(x) ; data: a = 1, 2 ; b = 3, 4 ; }"
     two = "netcdf t { dimensions: x = 3 ; variables: float a(x) ; data: a = 1, 2, 3 ; }"
