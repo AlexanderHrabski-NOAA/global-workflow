@@ -859,6 +859,9 @@ def main():
                              "parallel (-j), so more threads mostly waste CPU time")
     args = parser.parse_args()
 
+    if sys.version_info < (3, 11):
+        version = ".".join(str(part) for part in sys.version_info[:3])
+        sys.exit(f"ERROR: Python 3.11 or newer is required, this is {version} ({sys.executable})")
     for tree in (args.tree1, args.tree2):
         if not os.path.isdir(tree):
             sys.exit(f"ERROR: not a directory: {tree}")

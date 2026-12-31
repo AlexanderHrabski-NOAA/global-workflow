@@ -531,6 +531,13 @@ def test_main_netcdf_header_difference_is_reported(trees, run_main, log_dir):
     assert "ncdump -h diff" in logs[f"{CYCLE}.diff"]
 
 
+def test_main_rejects_old_python(trees, run_main, log_dir, monkeypatch):
+    monkeypatch.setattr(sys, "version_info", (3, 10, 12))
+    with pytest.raises(SystemExit, match="3.11 or newer is required, this is 3.10.12"):
+        run_main(*trees)
+    assert not log_dir.exists()  # refused before anything is touched
+
+
 def test_main_rejects_missing_directory(trees, run_main, tmp_path):
     with pytest.raises(SystemExit, match="not a directory"):
         run_main(trees[0], tmp_path / "missing")
