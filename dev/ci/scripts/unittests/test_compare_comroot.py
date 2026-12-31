@@ -586,6 +586,39 @@ def test_chunk_indices(monkeypatch):
     assert pieces((0, 3)) == []
     # a single value bigger than the limit is still read
     assert pieces((2,), 200) == [(slice(0, 1),), (slice(1, 2),)]
+    # a disk chunk bigger than the limit raises it: 200 bytes -> 2 levels of 80 bytes per piece
+    assert list(compare_comroot.chunk_indices((1, 3, 10), 8, 200)) == [(0, slice(0, 2)), (0, slice(2, 3))]
+
+
+class FakeVariable:
+    """A stand-in for a netCDF4 variable that records how it is read."""
+
+    def __init__(self, data, chunks):
+        self.data, self.chunks, self.reads = data, chunks, []
+        self.shape, self.dtype = data.shape, data.dtype
+
+    def chunking(self):
+        return self.chunks
+
+    def __getitem__(self, index):
+        self.reads.append(index)
+        return self.data[index]
+
+
+@pytest.mark.parametrize("chunks, n_reads", [
+    ([1, 1, 2, 5], 3),   # one level per disk chunk: read a level at a time, despite the smaller limit
+    ([1, 3, 2, 5], 1),   # the whole field is one disk chunk
+    ("contiguous", 18),  # not chunked: the limit applies (2 values per piece)
+    (None, 18),          # what netCDF3 files report
+])
+def test_value_blocks_never_reads_less_than_a_disk_chunk(monkeypatch, chunks, n_reads):
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(compare_comroot, "NETCDF_CHUNK_BYTES", 8)
+    data = np.arange(30, dtype="f4").reshape(1, 3, 2, 5)
+    var1, var2 = FakeVariable(data, chunks), FakeVariable(data, "contiguous")  # the larger chunk counts
+    blocks = list(compare_comroot.value_blocks(var1, var2, np))
+    assert len(var1.reads) == len(var2.reads) == n_reads
+    assert np.concatenate([a for a, _ in blocks]).tolist() == list(range(30))
 
 
 @pytest.mark.parametrize("shape", [(7,), (1, 6, 5), (3, 4, 5), (2, 1, 3, 4), (4, 30)])
@@ -732,6 +765,17 @@ def test_data_chunked_reading_finds_every_difference(trees, monkeypatch, leading
     status, text = data_of(trees, cdl_float(values1, dims), cdl_float(values2, dims))
     assert status == "differ"
     assert "y, x): 2 of 22 values differ, max abs difference 5" in text
+
+
+@need_netcdf
+@need_netcdf4
+def test_data_compressed_chunked_files(trees, monkeypatch):
+    monkeypatch.setattr(compare_comroot, "NETCDF_CHUNK_BYTES", 4)  # smaller than one disk chunk
+    cdl = ("netcdf t {{ dimensions: t = 1 ; z = 3 ; x = 2 ; variables: float v(t, z, x) ; "
+           "v:_ChunkSizes = 1, 1, 2 ; v:_DeflateLevel = 1 ; data: v = 1, 2, 3, 4, 5, {} ; }}")
+    status, text = data_of(trees, cdl.format(6), cdl.format(9), "nc4", "nc4")
+    assert status == "differ"
+    assert "v(t, z, x): 1 of 6 values differ, max abs difference 3" in text
 
 
 @need_netcdf

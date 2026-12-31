@@ -78,9 +78,9 @@ IGNORED_TOP_LEVEL_DIRS = ("logs",)
 # Text files larger than this are not diffed (the diff is held in memory)
 MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 
-# NetCDF variables are read in pieces of at most this many bytes per file, and the pieces are compared
-# this many values at a time. A piece holds a whole level of a compressed history file up to C768;
-# smaller pieces would make each such level be decompressed twice.
+# NetCDF variables are read in pieces of at most this many bytes per file, or of one disk chunk if that
+# is bigger (a chunk is decompressed whole however little of it is read), and the pieces are compared
+# this many values at a time.
 NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
 COMPARE_BLOCK_VALUES = 512 * 1024
 
@@ -215,8 +215,9 @@ def netcdf_variables(group, prefix=""):
     return found
 
 
-def chunk_indices(shape, itemsize):
-    """Indices that cover a variable of this shape in pieces of at most NETCDF_CHUNK_BYTES.
+def chunk_indices(shape, itemsize, disk_chunk=0):
+    """Indices that cover a variable of this shape in pieces of at most NETCDF_CHUNK_BYTES,
+    or of at most disk_chunk bytes if that is more.
 
     The pieces are slices along the first dimension whose steps are small enough, taken one
     index at a time of the dimensions before it; a scalar is a single piece.
@@ -224,13 +225,20 @@ def chunk_indices(shape, itemsize):
     if not shape:
         yield Ellipsis
         return
+    limit = max(NETCDF_CHUNK_BYTES, disk_chunk)
     axis = 0
-    while axis < len(shape) - 1 and itemsize * math.prod(shape[axis + 1:]) > NETCDF_CHUNK_BYTES:
+    while axis < len(shape) - 1 and itemsize * math.prod(shape[axis + 1:]) > limit:
         axis += 1
-    step = max(1, NETCDF_CHUNK_BYTES // max(itemsize * math.prod(shape[axis + 1:]), 1))
+    step = max(1, limit // max(itemsize * math.prod(shape[axis + 1:]), 1))
     for outer in itertools.product(*(range(n) for n in shape[:axis])):
         for start in range(0, shape[axis], step):
             yield (*outer, slice(start, min(start + step, shape[axis])))
+
+
+def disk_chunk_bytes(var):
+    """The uncompressed size of one of a variable's chunks on disk, or 0 if it is not chunked."""
+    chunks = var.chunking()  # a list of lengths, "contiguous", or None for netCDF3 files
+    return math.prod(chunks) * var.dtype.itemsize if isinstance(chunks, list) else 0
 
 
 def value_blocks(var1, var2, np):
@@ -238,7 +246,8 @@ def value_blocks(var1, var2, np):
 
     Comparing needs temporary arrays several times the size of the data, hence the small blocks.
     """
-    for index in chunk_indices(var1.shape, var1.dtype.itemsize):
+    disk_chunk = max(disk_chunk_bytes(var1), disk_chunk_bytes(var2))
+    for index in chunk_indices(var1.shape, var1.dtype.itemsize, disk_chunk):
         piece1 = np.asarray(var1[index]).ravel()
         piece2 = np.asarray(var2[index]).ravel()
         for start in range(0, piece1.size, COMPARE_BLOCK_VALUES):
