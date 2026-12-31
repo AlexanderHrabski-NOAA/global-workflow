@@ -79,8 +79,9 @@ IGNORED_TOP_LEVEL_DIRS = ("logs",)
 MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 
 # NetCDF variables are read in pieces of at most this many bytes per file, and the pieces are compared
-# this many values at a time. Together they keep a process under 128 MB up to C768.
-NETCDF_CHUNK_BYTES = 16 * 1024 * 1024
+# this many values at a time. A piece holds a whole level of a compressed history file up to C768;
+# smaller pieces would make each such level be decompressed twice.
+NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
 COMPARE_BLOCK_VALUES = 512 * 1024
 
 # The most differing variables or records listed in a value comparison; the rest are counted.
