@@ -7,6 +7,7 @@ What is compared:
     Every file under each pslot, EXCEPT the top-level logs/ directory and
     files ending in .txt or .log. (Archives and compressed files are compared.)
     With -c YYYYMMDDHH, only that cycle (files under <run>.YYYYMMDD/HH/).
+    Symlinks to files and directories are followed.
 
 How:
     1. File existence: list files present in only one of the trees.
@@ -38,6 +39,7 @@ Output:
                         no_cycle.diff. Within a cycle, differing files and diffs are
                         grouped by file extension.
     The logs are the same no matter how many jobs are used.
+    Logs of an earlier run in the same directory are removed first.
 
 Usage:
     compare_comroot.py [-c YYYYMMDDHH] [-j JOBS] [--skip-netcdf-data] [--skip-grib2-data] [--wgrib2-threads N] /path/to/COMROOT/pslot_1 /path/to/COMROOT/pslot_2
@@ -48,7 +50,8 @@ the NetCDF value comparison needs the netCDF4 Python module; the GRIB2 compariso
 as "not compared" and everything else still works. Each wgrib2 process is limited to one thread
 (--wgrib2-threads): the files are already compared in parallel (-j), and wgrib2's default of one thread
 per CPU, times many processes at once, overloads the machine.
-Exit status: 0 if the trees are identical, 1 otherwise.
+Exit status: 0 if the trees are identical, 1 otherwise. Having no files to compare, a directory
+that cannot be listed, or a symlink loop is an error (1).
 """
 
 import argparse
@@ -281,8 +284,7 @@ def cap_lines(lines, hint):
     """The first MAX_DETAIL_LINES lines; if there are more, a line counting the rest and `hint`."""
     if len(lines) <= MAX_DETAIL_LINES:
         return lines
-    FIELD_NUM_CORRECTION = MAX_DETAIL_LINES + 2 #two extra output lines before records listed
-    return lines[:MAX_DETAIL_LINES] + [f"... and {len(lines) - FIELD_NUM_CORRECTION} additional; {hint}"]
+    return lines[:MAX_DETAIL_LINES] + [f"... and {len(lines) - MAX_DETAIL_LINES} additional; {hint}"]
 
 
 def compare_data(path1, path2):
@@ -537,13 +539,25 @@ def list_files(root, cycle=None):
     """Return the set of file paths under root, relative to root, minus ignored ones.
 
     If cycle (YYYYMMDDHH) is given, only files belonging to that cycle are included.
-    Symlinks are listed as files too (checksummed by what they point to; broken
-    links are reported as unreadable).
+    Symlinks are followed, both to files (checksummed by what they point to; broken
+    links are reported as unreadable) and to directories. A directory that cannot be
+    listed, or a link back to one of its own parents, stops the run.
     """
+    def stop(error):
+        sys.exit(f"ERROR: cannot list directory: {error}")
+
     found = set()
-    for dirpath, dirnames, filenames in os.walk(root):
+    parents = {root: {os.path.realpath(root)}}  # real paths of each directory and its parents
+    for dirpath, dirnames, filenames in os.walk(root, onerror=stop, followlinks=True):
         if dirpath == root:
             dirnames[:] = [d for d in dirnames if d not in IGNORED_TOP_LEVEL_DIRS]
+        seen = parents.pop(dirpath)
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            real = os.path.realpath(path)
+            if real in seen:
+                sys.exit(f"ERROR: symlink loop: {path}")
+            parents[path] = seen | {real}
         for name in filenames:
             if name.endswith(IGNORED_EXTENSIONS):
                 continue
@@ -849,12 +863,17 @@ def main():
     pslot2 = os.path.basename(os.path.normpath(args.tree2))
     log_dir = os.path.join(find_gw_root(), "logs", "comroot-compare", f"{pslot1}_vs_{pslot2}")
     os.makedirs(log_dir, exist_ok=True)
+    for name in os.listdir(log_dir):  # an earlier run's reports must not pass for this run's
+        if name == "summary.log" or name.endswith(".diff"):
+            os.remove(os.path.join(log_dir, name))
 
     # ---- Step 1: file existence ----
     status("Listing files...")
     files1 = list_files(args.tree1, args.cycle)
     files2 = list_files(args.tree2, args.cycle)
     status(f"Found {len(files1)} files in tree 1 and {len(files2)} files in tree 2")
+    if not files1 and not files2:
+        sys.exit("ERROR: no files to compare" + (f" for cycle {args.cycle}" if args.cycle else ""))
 
     results = defaultdict(CycleResult)  # cycle -> CycleResult
     for f in sorted(files1 - files2):

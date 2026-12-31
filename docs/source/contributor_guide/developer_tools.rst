@@ -77,7 +77,7 @@ Usage
    * - ``--wgrib2-threads N``
      - Number of OpenMP threads for each ``wgrib2`` process. Default: 1, whatever ``OMP_NUM_THREADS`` says. Files are already compared in parallel with ``-j``, and ``wgrib2``'s own default of one thread per CPU, multiplied by many processes at once, overloads the machine. In a test with 16 file pairs and ``-j 8`` on a 64-CPU node, one thread per process was about 4 times faster and used about 40 times less CPU time than the ``wgrib2`` default. Raise it only when comparing a few very large files with a small ``-j``.
 
-The exit status is ``0`` if the trees are identical and ``1`` if they differ, so the script can be used in other scripts and CI jobs. Invalid arguments (a missing directory, a malformed cycle, ``--jobs`` below 1) stop the script with an error message.
+The exit status is ``0`` if the trees are identical and ``1`` if they differ, so the script can be used in other scripts and CI jobs. Invalid arguments (a missing directory, a malformed cycle, ``--jobs`` below 1) stop the script with an error message, as do finding no files to compare (e.g. a mistyped cycle), a directory that cannot be listed and a symbolic link loop.
 
 What is compared
 ================
@@ -87,7 +87,7 @@ Every file under each pslot is compared, **except**:
 * the top-level ``logs/`` directory (a ``logs/`` directory deeper in the tree *is* compared), and
 * files whose names end in ``.txt`` or ``.log``.
 
-Archives and compressed files (``.tar``, ``.gz``, ...) are compared like any other file; for example ``foo.txt.gz`` is not ignored. Symbolic links are checksummed by the file they point to.
+Archives and compressed files (``.tar``, ``.gz``, ...) are compared like any other file; for example ``foo.txt.gz`` is not ignored. Symbolic links are followed: a link to a file is checksummed by the file it points to, and the files under a linked directory are compared.
 
 For each file the script does the following:
 
@@ -105,7 +105,7 @@ A file that cannot be read (a broken symlink, a permission error) is reported as
 Output
 ======
 
-Progress messages go to stdout only. The report is written under ``$HOMEglobal/logs/comroot-compare/<pslot_1>_vs_<pslot_2>/`` (``$HOMEglobal`` if set, otherwise the root of the git checkout containing the script):
+Progress messages go to stdout only. The report is written under ``$HOMEglobal/logs/comroot-compare/<pslot_1>_vs_<pslot_2>/`` (``$HOMEglobal`` if set, otherwise the root of the git checkout containing the script). The ``summary.log`` and ``.diff`` files of an earlier run in that directory are removed first:
 
 .. list-table::
    :header-rows: 1

@@ -214,6 +214,40 @@ def test_list_files_includes_symlinks_even_broken(trees):
     assert compare_comroot.list_files(str(root)) == {"real.dat", "good_link", "broken_link"}
 
 
+def test_list_files_follows_directory_symlinks(trees):
+    root, _ = trees
+    write(root, "real/f.dat", "x")
+    os.symlink("real", root / "dir_link")
+    assert compare_comroot.list_files(str(root)) == {"real/f.dat", "dir_link/f.dat"}
+
+
+@pytest.mark.parametrize("links", [
+    {"sub/up": ".."},                                    # back to a parent
+    {"x": "../../ext", "../../ext/back": "../pslot/root"},  # through a directory outside the tree
+])
+def test_list_files_symlink_loop_is_an_error(tmp_path, links):
+    root = tmp_path / "pslot" / "root"
+    (root / "sub").mkdir(parents=True)
+    (tmp_path / "ext").mkdir()
+    for link, target in links.items():
+        os.symlink(target, os.path.normpath(root / link))
+    with pytest.raises(SystemExit, match="symlink loop"):
+        compare_comroot.list_files(str(root))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
+@pytest.mark.parametrize("locked", ["sub", "."])
+def test_list_files_unlistable_directory_is_an_error(trees, locked):
+    root, _ = trees
+    write(root, "sub/f.dat", "x")
+    (root / locked).chmod(0)
+    try:
+        with pytest.raises(SystemExit, match="cannot list directory"):
+            compare_comroot.list_files(str(root))
+    finally:
+        (root / locked).chmod(0o755)
+
+
 # -----------------------------------------------------------------------------
 # compare_file
 # -----------------------------------------------------------------------------
@@ -421,6 +455,8 @@ def test_main_cycle_option_restricts_comparison(trees, run_main):
 
 
 def test_main_cycle_option_skips_other_cycles_existence_check(trees, run_main):
+    for tree in trees:
+        write(tree, f"{CYCLE_DIR}/a.dat", "same")
     write(trees[0], "gdas.20211221/00/only1.dat", "x")
     assert run_main("-c", CYCLE, *trees) == 0
 
@@ -441,8 +477,29 @@ def test_main_logs_do_not_depend_on_jobs(trees, run_main, log_dir):
 
 
 def test_main_log_dir_name_ignores_trailing_slash(trees, run_main, log_dir):
+    for tree in trees:
+        write(tree, "fix/a.dat", "same")
     assert run_main(f"{trees[0]}/", f"{trees[1]}/") == 0
     assert (log_dir / "summary.log").is_file()
+
+
+@pytest.mark.parametrize("args", [[], ["-c", "2099010100"]])
+def test_main_nothing_to_compare_is_an_error(trees, run_main, args):
+    if args:  # the trees have files, but none in the requested cycle
+        for tree in trees:
+            write(tree, f"{CYCLE_DIR}/a.dat", "same")
+    with pytest.raises(SystemExit, match="no files to compare"):
+        run_main(*args, *trees)
+
+
+def test_main_removes_reports_of_an_earlier_run(trees, run_main, log_dir):
+    for tree in trees:
+        write(tree, f"{CYCLE_DIR}/a.dat", "same")
+        write(tree, "gdas.20211221/00/b.dat", "same")
+    assert run_main(*trees) == 0
+    (log_dir / "notes").write_text("not a report")
+    assert run_main("-c", CYCLE, *trees) == 0
+    assert set(read_logs(log_dir)) == {"summary.log", f"{CYCLE}.diff", "notes"}
 
 
 def test_main_unreadable_file_counts_as_difference(trees, run_main, log_dir):
@@ -516,6 +573,14 @@ def test_data_value_difference(trees):
     assert status == "differ"
     assert "1 of 1 variables differ:" in text
     assert "v(x): 1 of 2 values differ, max abs difference 1.5" in text
+
+
+@pytest.mark.parametrize("n, extra", [(21, 1), (25, 5)])
+def test_cap_lines_counts_the_lines_left_out(n, extra):
+    """Needs no NetCDF or GRIB2 tools, unlike the tests of the capped reports."""
+    lines = compare_comroot.cap_lines([str(i) for i in range(n)], "hint")
+    assert len(lines) == compare_comroot.MAX_DETAIL_LINES + 1
+    assert lines[-1] == f"... and {extra} additional; hint"
 
 
 def many_vars_cdl(n, value):
