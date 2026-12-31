@@ -193,7 +193,7 @@ def compare_headers(path1, path2):
     headers = []
     for path in (path1, path2):
         try:
-            result = subprocess.run(["ncdump", "-h", path], capture_output=True, text=True)
+            result = subprocess.run(["ncdump", "-h", path], capture_output=True, text=True, errors="backslashreplace")
         except FileNotFoundError:
             return "unavailable", "ncdump not found on PATH (load a netcdf module)"
         if result.returncode != 0:

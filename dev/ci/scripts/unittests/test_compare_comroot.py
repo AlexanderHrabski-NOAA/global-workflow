@@ -363,6 +363,17 @@ def test_netcdf_identical_files(trees):
 
 
 @need_netcdf
+def test_netcdf_header_with_non_utf8_bytes(trees):
+    """Latin-1 attributes (e.g. a degree sign) must not crash, and different bytes must still show."""
+    for tree, byte in zip(trees, (b"\xb0", b"\xb1")):
+        cdl = write(tree, "f.cdl", b'netcdf t { :units = "' + byte + b'" ; }')  # ncgen garbles \x escapes
+        subprocess.run(["ncgen", "-o", str(tree / "f.nc"), str(cdl)], check=True)
+    status, text = compare(trees, "f.nc").detail
+    assert status == "differ"
+    assert r"\xb0" in text and r"\xb1" in text
+
+
+@need_netcdf
 def test_compare_headers_ncdump_failure_is_unavailable(trees):
     write(trees[0], "f.nc", b"not a netcdf file")
     write(trees[1], "f.nc", b"also not netcdf!")
