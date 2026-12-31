@@ -58,6 +58,7 @@ import argparse
 import codecs
 import difflib
 import hashlib
+import itertools
 import math
 import multiprocessing
 import os
@@ -77,8 +78,10 @@ IGNORED_TOP_LEVEL_DIRS = ("logs",)
 # Text files larger than this are not diffed (the diff is held in memory)
 MAX_TEXT_DIFF_BYTES = 20 * 1024 * 1024
 
-# NetCDF variables are read and compared in pieces of about this many bytes per file
-NETCDF_CHUNK_BYTES = 32 * 1024 * 1024
+# NetCDF variables are read in pieces of at most this many bytes per file, and the pieces are compared
+# this many values at a time. Together they keep a process under 128 MB up to C768.
+NETCDF_CHUNK_BYTES = 16 * 1024 * 1024
+COMPARE_BLOCK_VALUES = 512 * 1024
 
 # The most differing variables or records listed in a value comparison; the rest are counted.
 MAX_DETAIL_LINES = 20
@@ -212,17 +215,33 @@ def netcdf_variables(group, prefix=""):
 
 
 def chunk_indices(shape, itemsize):
-    """Indices that cover a variable of this shape in pieces of about NETCDF_CHUNK_BYTES.
+    """Indices that cover a variable of this shape in pieces of at most NETCDF_CHUNK_BYTES.
 
-    The pieces are slices along the first dimension; a scalar is a single piece.
+    The pieces are slices along the first dimension whose steps are small enough, taken one
+    index at a time of the dimensions before it; a scalar is a single piece.
     """
     if not shape:
         yield Ellipsis
         return
-    row_bytes = max(itemsize * math.prod(shape[1:]), 1)
-    step = max(1, NETCDF_CHUNK_BYTES // row_bytes)
-    for start in range(0, shape[0], step):
-        yield slice(start, min(start + step, shape[0]))
+    axis = 0
+    while axis < len(shape) - 1 and itemsize * math.prod(shape[axis + 1:]) > NETCDF_CHUNK_BYTES:
+        axis += 1
+    step = max(1, NETCDF_CHUNK_BYTES // max(itemsize * math.prod(shape[axis + 1:]), 1))
+    for outer in itertools.product(*(range(n) for n in shape[:axis])):
+        for start in range(0, shape[axis], step):
+            yield (*outer, slice(start, min(start + step, shape[axis])))
+
+
+def value_blocks(var1, var2, np):
+    """The values of two variables of the same shape, as matching flat arrays of COMPARE_BLOCK_VALUES.
+
+    Comparing needs temporary arrays several times the size of the data, hence the small blocks.
+    """
+    for index in chunk_indices(var1.shape, var1.dtype.itemsize):
+        piece1 = np.asarray(var1[index]).ravel()
+        piece2 = np.asarray(var2[index]).ravel()
+        for start in range(0, piece1.size, COMPARE_BLOCK_VALUES):
+            yield piece1[start:start + COMPARE_BLOCK_VALUES], piece2[start:start + COMPARE_BLOCK_VALUES]
 
 
 def same_values(a, b, np):
@@ -257,9 +276,7 @@ def compare_variable(name, var1, var2, np):
 
     n_total = n_differ = n_nonfinite = 0
     largest = None
-    for index in chunk_indices(var1.shape, var1.dtype.itemsize):
-        a = np.asarray(var1[index])
-        b = np.asarray(var2[index])
+    for a, b in value_blocks(var1, var2, np):
         equal = a == b  # in the stored types, so large integers are not rounded
         if a.dtype.kind == "f" and b.dtype.kind == "f":
             equal |= np.isnan(a) & np.isnan(b)
@@ -311,6 +328,7 @@ def compare_data(path1, path2):
     except ImportError:
         return "unavailable", "the netCDF4 Python module was not found (pip install netCDF4)"
 
+    netCDF4.set_chunk_cache(0)  # else every variable keeps up to 64 MB until its file is closed
     lines = []
     datasets = []
     try:

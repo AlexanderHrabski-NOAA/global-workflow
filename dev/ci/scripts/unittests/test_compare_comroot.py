@@ -574,14 +574,30 @@ def data_of(trees, cdl1, cdl2, kind1="nc3", kind2="nc3"):
 
 def test_chunk_indices(monkeypatch):
     monkeypatch.setattr(compare_comroot, "NETCDF_CHUNK_BYTES", 100)
+
+    def pieces(shape, itemsize=8):
+        return list(compare_comroot.chunk_indices(shape, itemsize))
+
     # 5 values of 8 bytes per row -> 40 bytes per row -> 2 rows per piece
-    pieces = list(compare_comroot.chunk_indices((10, 5), 8))
-    assert pieces == [slice(0, 2), slice(2, 4), slice(4, 6), slice(6, 8), slice(8, 10)]
-    assert list(compare_comroot.chunk_indices((3,), 8)) == [slice(0, 3)]
-    assert list(compare_comroot.chunk_indices((), 8)) == [Ellipsis]
-    assert list(compare_comroot.chunk_indices((0, 3), 8)) == []
-    # a single row bigger than the limit is still read, one row at a time
-    assert list(compare_comroot.chunk_indices((2, 100), 8)) == [slice(0, 1), slice(1, 2)]
+    assert pieces((5, 5)) == [(slice(0, 2),), (slice(2, 4),), (slice(4, 5),)]
+    # (time, level, x): one time step is too big, so it is cut by level
+    assert pieces((1, 3, 10)) == [(0, slice(0, 1)), (0, slice(1, 2)), (0, slice(2, 3))]
+    assert pieces(()) == [Ellipsis]
+    assert pieces((0, 3)) == []
+    # a single value bigger than the limit is still read
+    assert pieces((2,), 200) == [(slice(0, 1),), (slice(1, 2),)]
+
+
+@pytest.mark.parametrize("shape", [(7,), (1, 6, 5), (3, 4, 5), (2, 1, 3, 4), (4, 30)])
+@pytest.mark.parametrize("limit", [1, 24, 100, 10000])
+def test_chunk_indices_covers_every_value_once_within_the_limit(monkeypatch, shape, limit):
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(compare_comroot, "NETCDF_CHUNK_BYTES", limit)
+    seen = np.zeros(shape, dtype="f4")
+    for index in compare_comroot.chunk_indices(shape, 4):
+        assert seen[index].nbytes <= max(limit, 4)
+        seen[index] += 1
+    assert (seen == 1).all()
 
 
 @need_netcdf
@@ -705,15 +721,17 @@ def test_data_variable_only_in_one_file_and_shape_mismatch(trees):
 
 @need_netcdf
 @need_netcdf4
-def test_data_chunked_reading_finds_every_difference(trees, monkeypatch):
+@pytest.mark.parametrize("leading", ["", "t = 1 ; "])  # history files have a time dimension of length 1
+def test_data_chunked_reading_finds_every_difference(trees, monkeypatch, leading):
     monkeypatch.setattr(compare_comroot, "NETCDF_CHUNK_BYTES", 16)  # 2 rows of 2 floats per piece
+    monkeypatch.setattr(compare_comroot, "COMPARE_BLOCK_VALUES", 3)
     rows = 11
     values1 = ", ".join(str(i) for i in range(2 * rows))
     values2 = ", ".join(str(i + (5 if i in (1, 21) else 0)) for i in range(2 * rows))  # first and last piece
-    dims = f"y = {rows} ; x = 2"
+    dims = f"{leading}y = {rows} ; x = 2"
     status, text = data_of(trees, cdl_float(values1, dims), cdl_float(values2, dims))
     assert status == "differ"
-    assert "v(y, x): 2 of 22 values differ, max abs difference 5" in text
+    assert "y, x): 2 of 22 values differ, max abs difference 5" in text
 
 
 @need_netcdf
